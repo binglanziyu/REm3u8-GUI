@@ -2,9 +2,9 @@
 
 # REm3u8-GUI
 
-**N_m3u8DL-RE 的可视化操作界面，。**
+**N_m3u8DL-RE 的可视化操作界面。**
 
-![Version](https://img.shields.io/badge/version-3.1.3-2ea043?style=flat-square)
+![Version](https://img.shields.io/badge/version-3.2.0-2ea043?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square)
 ![Runtime](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)
@@ -74,6 +74,7 @@ REm3u8-GUI 是 [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) 的 Windows
 
 | 版本 | 文件 | 大小 | 形态 |
 |:--|:--|:--|:--|
+| v3.2.0 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.0/REM-GUI.exe) | 24.28 MB | 新增多任务并行下载；暂停/继续/取消移入任务右键菜单；点击任务查看详细报错；底部暂停按钮移除 |
 | v3.1.3 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.1.3/REM-GUI.exe) | 24.32 MB | 单文件免安装，引擎与 FFmpeg 已内置（修复日志区中文乱码、暂停后残留子进程、续传临时目录可能误删、引擎探测导致界面卡顿；去除日志区重复的白色滚动条与日志诊断） |
 | v3.1.2 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.1.2/REM-GUI.exe) | 24.00 MB | 单文件免安装，引擎与 FFmpeg 已内置（修复解密失败误判、403 鉴权失效前置识别、续传前 token 时效探活，补片可命中残片；补片缺失率只算已落盘残片，未下载分片不再导致放弃） |
 | v3.1.1 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.1.1/REM-GUI.exe) | 24.00 MB | 单文件免安装，引擎与 FFmpeg 已内置（修复高级设置多行输入框的白色原生滚动条，长 URL 与长参数改为自动折行） |
@@ -81,8 +82,8 @@ REm3u8-GUI 是 [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) 的 Windows
 | v3.0.1 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.0.1/REM-GUI.exe) | 23.99 MB | 单文件免安装，引擎与 FFmpeg 已内置（修复进度读数误判、失败误判成功、完成提醒增强） |
 | v3.0.0 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.0.0/REM-GUI.exe) | 23.98 MB | 单文件免安装，引擎与 FFmpeg 已内置 |
 
-- 直链（复制到下载工具即可）：`https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.1.3/REM-GUI.exe`
-- 全部版本与更新记录见 [Releases](https://github.com/binglanziyu/REm3u8-GUI/releases)。国内访问慢可走 [ghproxy 镜像](https://ghproxy.net/https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.1.3/REM-GUI.exe)。
+- 直链（复制到下载工具即可）：`https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.0/REM-GUI.exe`
+- 全部版本与更新记录见 [Releases](https://github.com/binglanziyu/REm3u8-GUI/releases)。国内访问慢可走 [ghproxy 镜像](https://ghproxy.net/https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.0/REM-GUI.exe)。
 - 免安装、免 .NET SDK、免额外附件：双击即用，配置与日志写在程序目录。仅支持 Windows 10 / 11，需要 .NET Framework 4.8（系统自带）。
 
 ## 快速开始
@@ -137,7 +138,7 @@ powershell -ExecutionPolicy Bypass -File .\REM-GUI-src\tools\smoke_test.ps1
 powershell -ExecutionPolicy Bypass -File .\REM-GUI-src\tools\e2e_test.ps1
 ```
 
-> 只想用成品不必构建，直接取 [REM-GUI.exe v3.1.3](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.1.3/REM-GUI.exe)；需要改代码或自行验证构建链路时，再按上面的步骤来。
+> 只想用成品不必构建，直接取 [REM-GUI.exe v3.2.0](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.0/REM-GUI.exe)；需要改代码或自行验证构建链路时，再按上面的步骤来。
 
 ## 目录结构
 

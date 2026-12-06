@@ -30,7 +30,27 @@ namespace Rem.Engine
         public string Speed = "";
         // 引擎在收口帧里给出的整片总大小（如 "1.95GB"）：这是容量，绝不能再当速率
         public string Size = "";
+        // 剩余时间：直取引擎面板的 ETA 字段。自己按速率估算在变速网络上会跳得比真实值还离谱
+        public string Eta = "";
+        // 最近一次成功吃到进度帧的时刻，供「分片落盘兜底」判断引擎是否还在报进度
+        public DateTime LastFrameAt = DateTime.MinValue;
+        // 单帧分片数上限：超过这个量级的「数字/数字」几乎必然是 URL 或路径片段，不是分片计数
+        private const int MaxSegments = 65535;
+        // 带同帧 % 的正式面板放宽上限：上万分片的超长 HLS 确实存在；裸计数那条路仍守 65535
+        private const int MaxSegmentsFramed = 2000000;
+        // 已进入合并/混流阶段：此时引擎只刷百分比，纯 % 帧可以自由推进
+        public bool PostPhase;
 
+        // 一帧完整的引擎面板：N/M X% —— 三者必须同帧出现才认作下载进度。
+        // 早先只认 N/M、也只认 %，于是 URL 里的 ".../202612061038/64649c58..." 被读成
+        // 1000/64649，补片提示 "1/2" 被读成 50%（D13）
+        private static readonly Regex RxFrame = new Regex(
+            "(\\d+)\\s*/\\s*(\\d+)\\s+([0-9]+(?:\\.[0-9]+)?)\\s*%",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        // ETA：--:--:-- 是"还没算出来"的占位；负向前瞻挡掉日志时间戳的 ".856" 毫秒尾巴
+        private static readonly Regex RxEta = new Regex(
+            "(\\d{1,2}:\\d{2}:\\d{2}|--:--:--)(?!\\.\\d)",
+            RegexOptions.Compiled);
         private static readonly Regex RxCount = new Regex("(\\d+)\\s*/\\s*(\\d+)", RegexOptions.Compiled);
         private static readonly Regex RxPct = new Regex("([0-9]+(?:\\.[0-9]+)?)\\s*%", RegexOptions.Compiled);
         // 速率：单位后面必须真的带速率后缀（Bps / B/s / B/sec）。
@@ -42,10 +62,18 @@ namespace Rem.Engine
         private static readonly Regex RxSize = new Regex(
             "([0-9]+(?:\\.[0-9]+)?)\\s*([KMGT])i?B(?![A-Za-z])",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        // 流信息行里的分片总数：「Vid ... | 60 Segments | ~03m00s」。
+        // 引擎 stdout 被重定向后，下载阶段可能一个计数帧都不给（实测本地 HLS 与 fMP4+AES-128 均为 0 帧），
+        // 这行是分片总数唯一的提前来源；拿不到 Total，落盘兜底就永远停在 0/?。
+        private static readonly Regex RxSegments = new Regex(
+            "(\\d+)\\s*Segments\\b",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public void Reset()
         {
-            Done = 0; Total = 0; Pct = -1; Speed = ""; Size = "";
+            Done = 0; Total = 0; Pct = -1; Speed = ""; Size = ""; Eta = "";
+            LastFrameAt = DateTime.MinValue;
+            PostPhase = false;
         }
 
         /// <summary>从一行输出里抽取进度；返回 true 表示这行是进度帧（不再进日志）。</summary>
@@ -54,69 +82,187 @@ namespace Rem.Engine
             speedText = "";
             if (string.IsNullOrEmpty(line)) return false;
 
-            Match mc = RxCount.Match(line);
-            Match mp = RxPct.Match(line);
-            bool hasCount = mc.Success;
-            bool hasPct = mp.Success;
-            if (!hasCount && !hasPct) return false;
-
-            // 速率只认带 Bps / B/s / B/sec 后缀的字段；"1.95GB" 这种容量单独走 RxSize
-            string spd = "";
-            Match ms = RxSpeed.Match(line);
-            if (ms.Success)
+            // 流信息行优先：「60 Segments」是分片总数唯一的提前来源，只补空位。
+            // 已经拿到过计数帧（Total>0）就以帧为准，不再被后出现的别的轨带偏
+            if (Total <= 0 && line.IndexOf("://", StringComparison.Ordinal) < 0)
             {
-                // 0.00Bps 是引擎"刚建连还没收到数据"时的占位，显示出来只是噪声
-                double val;
-                double.TryParse(ms.Groups[1].Value, System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out val);
-                string unit = ms.Groups[2].Success ? ms.Groups[2].Value.ToUpperInvariant() + "B" : "B";
-                if (val > 0) spd = ms.Groups[1].Value + " " + unit + "/s";
+                Match mseg = RxSegments.Match(line);
+                if (mseg.Success)
+                {
+                    int segAll;
+                    if (int.TryParse(mseg.Groups[1].Value, out segAll) && segAll > 0 && segAll <= MaxSegmentsFramed)
+                    {
+                        Total = segAll;
+                        Done = 0;
+                        Pct = 0;
+                    }
+                }
             }
 
-            string size = "";
-            Match mz = RxSize.Match(line);
-            if (mz.Success)
+            // 重定向后引擎的进度帧之间既无 \n 也无 \r，832 帧会粘成一条几十 KB 的长行（实测 86KB）。
+            // 只解析行尾窗口、且只认窗口里最后一个帧 —— 那才是最新状态；
+            // 早先取行内首个匹配，于是长行永远定格在 0/64 0.00%，界面只剩「0 和完成」两档。
+            string tail = line.Length > 4096 ? line.Substring(line.Length - 4096) : line;
+
+            MatchCollection frames = RxFrame.Matches(tail);
+            if (frames.Count > 0)
             {
-                size = mz.Groups[1].Value + " " + mz.Groups[2].Value.ToUpperInvariant() + "B";
+                Match f = frames[frames.Count - 1];
+                int done;
+                int all;
+                double pct;
+                int.TryParse(f.Groups[1].Value, out done);
+                int.TryParse(f.Groups[2].Value, out all);
+                double.TryParse(f.Groups[3].Value, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out pct);
+                if (all > 0 && all <= MaxSegmentsFramed) Apply(done, all);
+                else ApplyPct(pct);
+                // 速率/ETA 只从「这一帧之后」的残余片段里取：长行前半段的速度早已过时，
+                // 全行匹配会把开头的 0.00Bps 一直贴在界面上
+                string rest = tail.Substring(f.Index + f.Length);
+                if (rest.Length > 96) rest = rest.Substring(0, 96);
+                // 速度兜底只回看本帧前后各 96 字符：整段 tail 回看会把很久以前的旧速率重新贴到界面上
+                int nearStart = f.Index - 96;
+                if (nearStart < 0) nearStart = 0;
+                string near = tail.Substring(nearStart, f.Index + f.Length - nearStart);
+                TakeSpeed(rest, near);
+                TakeEta(rest);
+                TakeSize(tail);
+                speedText = Speed;
+                return true;
             }
 
-            int done = 0;
-            int all = 0;
-            double pct = -1;
-            if (hasCount)
+            // 裸分片计数（不带 % 的简化面板）：保留兼容，但含 URL 的行直接判否 ——
+            // 下载地址是这种行里唯一会大量出现「数字/数字」的东西
+            if (line.IndexOf("://", StringComparison.Ordinal) < 0)
             {
-                int.TryParse(mc.Groups[1].Value, out done);
-                int.TryParse(mc.Groups[2].Value, out all);
+                Match mc = RxCount.Match(tail);
+                if (mc.Success)
+                {
+                    int done;
+                    int all;
+                    bool okDone = int.TryParse(mc.Groups[1].Value, out done);
+                    bool okAll = int.TryParse(mc.Groups[2].Value, out all);
+                    // 三条同时成立才算分片计数：都能解析、已完成不超过总数、总数在合理量级。
+                    // 少任何一条，"202612061038/64649"、"1/2 补片" 这类数字串都会冒充进度
+                    if (okDone && okAll && done <= all && all > 0 && all <= MaxSegments)
+                    {
+                        Apply(done, all);
+                        TakeSpeed(tail, tail);
+                        TakeEta(tail);
+                        TakeSize(tail);
+                        speedText = Speed;
+                        return true;
+                    }
+                }
             }
-            if (hasPct)
+
+            // 纯百分比帧（合并/混流阶段引擎只刷 %，不给分片计数）
+            Match mp = RxPct.Match(tail);
+            if (mp.Success)
             {
+                double pct;
                 double.TryParse(mp.Groups[1].Value, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out pct);
+                ApplyPct(pct);
+                TakeSpeed(tail, tail);
+                TakeSize(tail);
+                speedText = Speed;
+                return true;
             }
-            if (!hasCount && !hasPct) return false;
-            if (all <= 0 && pct < 0) return false;
+            return false;
+        }
 
-            // 口径统一：只要这一行给出了「已完成/总数」，就以分片计数为准，
-            // 不再采信同一行里出现的百分比（RE 会同时刷出子任务 100.0% 之类），
-            // 否则会出现 Done<Total 却显示 100.0% 的自相矛盾。
-            if (all > 0)
-            {
-                Total = all;
-                Done = done > all ? all : done;
-                Pct = Total > 0 ? Done * 100.0 / Total : 0;
-            }
-            else if (pct >= 0)
-            {
-                Pct = pct;
-                // 纯百分比帧（合并/后处理阶段只会刷 %）：进度满 100 时分片计数一并拉齐，
-                // 避免出现「46/51 但 100.0%」这种自相矛盾的读数。
-                if (pct >= 100 && Total > 0 && Done < Total) Done = Total;
-            }
+        /// <summary>
+        /// 口径统一：只要这一帧给出了「已完成/总数」，就以分片计数为准，
+        /// 不再采信同帧的百分比（RE 会同时刷出子任务 100.0% 之类），
+        /// 否则会出现 Done&lt;Total 却显示 100.0% 的自相矛盾。
+        /// </summary>
+        private void Apply(int done, int all)
+        {
+            Total = all;
+            Done = done > all ? all : done;
+            Pct = Total > 0 ? Done * 100.0 / Total : 0;
+            LastFrameAt = DateTime.Now;
+            // 满 100 就是收口帧：速率和剩余时间都是「还在跑」才成立的信息，留着只会误导
+            if (Pct >= 100) { Speed = ""; Eta = ""; }
+        }
+
+        /// <summary>
+        /// 纯百分比帧：合并/后处理阶段只会刷 %。进度满 100 时分片计数一并拉齐，
+        /// 避免出现「46/51 但 100.0%」这种自相矛盾的读数。
+        /// </summary>
+        private void ApplyPct(double pct)
+        {
+            // 下载阶段只要已经拿到过「N/M」基准，纯百分比帧一律不采信：
+            // RE 下载途中会刷子任务自己的 100.0%，采纳它会把进度条顶满再打回来（界面抽一下）
+            if (!PostPhase && Total > 0) return;
+            Pct = pct;
+            if (pct >= 100 && Total > 0 && Done < Total) Done = Total;
+            LastFrameAt = DateTime.Now;
+            if (Pct >= 100) { Speed = ""; Eta = ""; }
+        }
+
+        private void TakeSpeed(string primary, string fallback)
+        {
+            string spd = PickSpeed(primary);
+            if (spd.Length == 0) spd = PickSpeed(fallback);
             if (spd.Length > 0) Speed = spd;
-            if (size.Length > 0) Size = size;
-            // 收口帧只给总量、没有速率；不清空的话上一帧的速度会一直挂在"完成"上
+            // 收口帧只给总量、没有速率；不清空的话上一帧的速度会一直挂在「完成」上
             if (Pct >= 100) Speed = "";
-            speedText = Speed;
+        }
+
+        private static string PickSpeed(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            MatchCollection ms = RxSpeed.Matches(text);
+            if (ms.Count == 0) return "";
+            Match m = ms[ms.Count - 1];
+            double val;
+            double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out val);
+            // 0.00Bps 是引擎「刚建连还没收到数据」时的占位，显示出来只是噪声
+            if (!(val > 0)) return "";
+            string unit = m.Groups[2].Success ? m.Groups[2].Value.ToUpperInvariant() + "B" : "B";
+            return m.Groups[1].Value + " " + unit + "/s";
+        }
+
+        private void TakeEta(string text)
+        {
+            Match m = RxEta.Match(text);
+            if (!m.Success) return;
+            string v = m.Groups[1].Value;
+            // 引擎还没算出 ETA 时给的是 --:--:--，显示出来等于没有
+            Eta = v.IndexOf("-", StringComparison.Ordinal) >= 0 ? "" : v;
+            if (Pct >= 100) Eta = "";
+        }
+
+        private void TakeSize(string text)
+        {
+            MatchCollection zs = RxSize.Matches(text);
+            if (zs.Count == 0) return;
+            Match mz = zs[zs.Count - 1];
+            Size = mz.Groups[1].Value + " " + mz.Groups[2].Value.ToUpperInvariant() + "B";
+        }
+
+        /// <summary>
+        /// 用「临时目录已落盘分片数」反推进度：某些流（实测 fMP4 + AES-128）引擎的分片计数帧
+        /// 全程停在 0/N，只有落盘文件数才是真的。总数未知时不猜。
+        /// </summary>
+        public bool SyncDone(int fromDisk)
+        {
+            if (Total <= 1 || fromDisk <= 0) return false;
+            // 兜底永远不给 100%：Total 只统计主轨分片，临时目录里还会有音频/字幕分片，
+            // 数冒了就会把「还在跑」画成「已完成」。最后一格留给引擎自己收口
+            int cap = Total > 1 ? Total - 1 : Total;
+            // 盘上的片子已经不少于总数：主轨其实下完了，剩下的交还给引擎收口
+            bool capped = fromDisk > cap;
+            if (capped) fromDisk = cap;
+            if (fromDisk <= Done) return false;
+            Done = fromDisk;
+            Pct = Done * 100.0 / Total;
+            // 封顶时速率和剩余时间都失去意义（剩余的是后处理，不是下载），别挂在界面上误导
+            if (capped || Pct >= 100) { Speed = ""; Eta = ""; }
             return true;
         }
 
@@ -155,6 +301,8 @@ namespace Rem.Engine
                 string pctText = p < 0 ? "--" : p.ToString("0.0");
                 string s = Done + "/" + (Total > 0 ? Total.ToString() : "?") + "   " + pctText + "%";
                 if (!string.IsNullOrEmpty(Size)) s += "   ·   共 " + Size;
+                // 剩余时间只在没跑完时显示：完成态再挂一个 ETA 会让人以为它还在跑
+                if (!string.IsNullOrEmpty(Eta) && p < 100) s += "   ·   剩 " + Eta;
                 return s;
             }
         }
@@ -343,8 +491,22 @@ namespace Rem.Engine
                 // 不能让它把缓冲区涨到爆内存
                 if (len > 65536)
                 {
-                    Push(Enc.DecodeLine(line, 0, len), isErr);
-                    len = 0;
+                    // 切点必须落在 UTF-8 字符边界上：直接腰斩会把中文字符劈成两半，
+                    // DecodeLine 的「整行是否合法 UTF-8」判定就会把这整行错判成 GBK 变乱码
+                    int cut = len;
+                    while (cut > 0 && (line[cut - 1] & 0xC0) == 0x80) cut--;
+                    if (cut <= 0)
+                    {
+                        Push(Enc.DecodeLine(line, 0, len), isErr);
+                        len = 0;
+                    }
+                    else
+                    {
+                        Push(Enc.DecodeLine(line, 0, cut), isErr);
+                        int rest = len - cut;
+                        Buffer.BlockCopy(line, cut, line, 0, rest);
+                        len = rest;
+                    }
                 }
             }
             if (len > 0) Push(Enc.DecodeLine(line, 0, len), isErr);
@@ -369,6 +531,10 @@ namespace Rem.Engine
             catch (Exception __ex) { Note.Swallow(__ex); }
             line = line.TrimEnd();
             if (line.Length == 0) return;
+
+            // Spectre 重定向后进度帧之间没有换行，会粘成几十 KB 的单行：只留行尾窗口。
+            // 否则 86KB 巨串要过一遍行内断行正则、再进队列、最后灌进文本框，三重浪费
+            if (line.Length > 16384) line = line.Substring(line.Length - 8192);
 
             try
             {

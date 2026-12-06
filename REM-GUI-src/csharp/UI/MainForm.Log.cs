@@ -121,18 +121,59 @@ namespace Rem.UI
             return FailSignals.LooksLikeDecryptFailure(t);
         }
 
+        /// <summary>任务阶段：合并/混流阶段引擎不再刷分片计数，进度只能显示不确定态。</summary>
+        private enum JobPhase
+        {
+            Idle = 0,
+            Download = 1,
+            Post = 2
+        }
+
+        /// <summary>
+        /// 引擎进入「二进制合并 / 混流 / 封装」的特征行。只认进行时：
+        /// 启动早期必有一句「你已开启下载完成后混流，自动开启二进制合并」，
+        /// 把那种预告当阶段切换的话，进度条会在开工第 1 秒就变成不确定态。
+        /// </summary>
+        private static bool LooksLikePostProcess(string t)
+        {
+            if (string.IsNullOrEmpty(t)) return false;
+            if (t.IndexOf("自动开启", StringComparison.Ordinal) >= 0) return false;
+            if (t.IndexOf("下载完成后", StringComparison.Ordinal) >= 0) return false;
+            return t.IndexOf("二进制合并中", StringComparison.Ordinal) >= 0
+                || t.IndexOf("开始二进制合并", StringComparison.Ordinal) >= 0
+                || t.IndexOf("Binary merging", StringComparison.OrdinalIgnoreCase) >= 0
+                || t.IndexOf("正在混流", StringComparison.Ordinal) >= 0
+                || t.IndexOf("Muxing", StringComparison.OrdinalIgnoreCase) >= 0
+                || t.IndexOf("Remuxing", StringComparison.OrdinalIgnoreCase) >= 0
+                || t.IndexOf("正在封装", StringComparison.Ordinal) >= 0;
+        }
+
+        private void EnterPostProcess()
+        {
+            jobPhase = JobPhase.Post;
+            // 进入后处理后 Progress 要放开纯 % 帧：下载阶段被压住的百分比帧，这时候才是唯一进度源
+            prog.PostPhase = true;
+            SetStatus("合并/混流中 " + currentName());
+        }
+
         private void HandleLines(List<LineItem> lines)
         {
             bool changed = false;
             for (int i = 0; i < lines.Count; i++)
             {
                 string spd;
-                if (prog.Feed(lines[i].Text, out spd))
+                string t = lines[i].Text;
+                // GUI 自己写的提示行（">> 自动补片 1/2"）里同样带「数字/数字」，
+                // 直接喂给 Feed 会把进度条瞬间改成 50%，必须先排除
+                bool gui = t.StartsWith(">>", StringComparison.Ordinal);
+                if (!gui && prog.Feed(t, out spd))
                 {
                     changed = true;
                     continue;
                 }
-                string t = lines[i].Text;
+                // 下载 → 合并/混流：换阶段后引擎不再刷分片计数，进度条要切成不确定态，
+                // 否则界面会一直定在「下载中 x/y」，看着像卡死
+                if (!gui && jobPhase == JobPhase.Download && LooksLikePostProcess(t)) EnterPostProcess();
                 // 鉴权/网络失效必须先判：token 过期时引擎同样把 403 包成 Unhandled exception，
                 // 排在补片判定之前才能保证它既不打「残片」文案、也不进补片状态机
                 bool authFail = LooksLikeAuthFailure(t);
@@ -178,8 +219,8 @@ namespace Rem.UI
             // 早先两者挤在一行，总量 1.95GB 会被读成速度，用户根本分不清哪个是哪个
             lblProg.Text = prog.MainText;
             lblSpd.Text = prog.Speed;
-            lblProg.ForeColor = barDone ? Theme.Green : Theme.AccentLight;
-            bar.Invalidate();
+            // 收口满格转绿，和"还没下完的绿"区分开：进度条撤掉后，这条主行就是唯一的进度回显
+            lblProg.ForeColor = (state == RunState.Idle && prog.PercentInt >= 100) ? Theme.Green : Theme.AccentLight;
         }
 
         private void FlushLog()

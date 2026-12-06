@@ -1,4 +1,4 @@
-﻿// =====================================================================
+// =====================================================================
 //  UI\MainForm.Job.Complete.cs — MainForm 的任务收尾 / 自动补片 / 续传落盘分区（partial 拆分）
 //  纯代码搬移，逻辑与行为与拆分前完全一致（重构方案第 2 章）
 // =====================================================================
@@ -83,18 +83,33 @@ namespace Rem.UI
 
             // 暂停/失败后续传可用：按钮翻成「继续」，点它直接接着下；成功分支随后收回「暂停」
             bool canResume = !string.IsNullOrEmpty(currentResumeFile) && File.Exists(currentResumeFile);
-            btnStop.Text = canResume ? "继续" : "暂停";
-            btnStop.Enabled = canResume;
-            btnStop.ForeColor = canResume ? Theme.Green : Theme.Red;
             resumeReady = canResume;
 
             if (killed)
             {
-                log.Warn(">> 已暂停：" + name + "   进度已保留，点「继续」接着下");
-                SetStatus("已暂停", Theme.Orange);
-                SetTitleState("■ 已暂停");
-                ShowBanner("■  已暂停", name + "   ·   已下 " + prog.MainText + "   ·   点「继续」接着下", Theme.Orange, 6);
-                Native.FlashTaskbar(Handle, 3);
+                if (cancelRequested)
+                {
+                    // 右键「取消任务」：续传信息作废，任务记失败并注明「已取消」，
+                    // 但队列不跟着停——取消的只是这一条
+                    cancelRequested = false;
+                    RemoveResume();
+                    log.Warn(">> 已取消：" + name);
+                    log.Dim(">> 续传信息已作废；已下的分片仍留在 .parts 目录，需要空间可手动清理");
+                    SetStatus("已取消", Theme.Orange);
+                    SetTitleState("■ 已取消");
+                    FinishCurrentItem(false, "已取消");
+                    queueHold = false;
+                }
+                else
+                {
+                    log.Warn(">> 已暂停：" + name + "   进度已保留，右键「继续下载」接着下");
+                    SetStatus("已暂停", Theme.Orange);
+                    SetTitleState("■ 已暂停");
+                    // 暂停即停住队列：不自动跑下一条，等用户右键「继续下载」或点「开始下载」
+                    MarkCurrentStopped();
+                    ShowBanner("■  已暂停", name + "   ·   已下 " + prog.MainText + "   ·   右键任务选「继续下载」接着下", Theme.Orange, 6);
+                    Native.FlashTaskbar(Handle, 3);
+                }
             }
             else if (!jobFailed)
             {
@@ -105,13 +120,11 @@ namespace Rem.UI
                 PruneParts();
                 // 成功后没有可续传的东西：按钮收回「暂停」禁用态
                 resumeReady = false;
-                btnStop.Text = "暂停";
-                btnStop.Enabled = false;
-                btnStop.ForeColor = Theme.Red;
                 prog.Pct = 100;
                 if (prog.Total > 0) prog.Done = prog.Total;   // 完成即 100%：分片计数同步拉齐，口径一致
                 prog.Speed = "";                              // 完成后不该再挂着最后一帧的瞬时速率
-                barDone = true;
+                prog.Eta = "";
+                jobPhase = JobPhase.Idle;                     // 收口即脱离阶段态，脉冲跟着停
                 RefreshProgressUi();
                 // 完成必须有存在感：进度条满格转绿 + 日志顶部整宽绿色横幅 + 任务栏按钮闪烁。
                 // 横幅常驻（seconds=0）：切到别的窗口再回来，跑完这件事还在，直到点它或开始下一次任务
@@ -122,6 +135,7 @@ namespace Rem.UI
                     Theme.Green, 0);
                 Native.FlashTaskbar(Handle, 4);
                 log.Diag("进度收口 " + prog.Text, "Progress");
+                FinishCurrentItem(true, "");
             }
             else
             {
@@ -132,10 +146,13 @@ namespace Rem.UI
                 SetStatus("失败：" + why, Theme.Red);
                 SetTitleState("✕ 下载失败");
                 prog.Speed = "";
+                prog.Eta = "";
+                jobPhase = JobPhase.Idle;
                 RefreshProgressUi();
                 ShowBanner("✕  下载失败（" + why + "）",
                     name + "   ·   续传文件已保留，点「继续」接着下   ·   点此收起", Theme.Red, 0);
                 Native.FlashTaskbar(Handle, 5);
+                FinishCurrentItem(false, why);
             }
 
             if (dropped > 0)

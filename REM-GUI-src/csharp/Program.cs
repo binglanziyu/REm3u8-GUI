@@ -1,4 +1,4 @@
-// =====================================================================
+﻿// =====================================================================
 //  Program.cs — 进程入口：单实例、DPI 感知、路径初始化、异常兜底
 //  启动序列严格按「<5ms 抢锁 → 只判存在 → 立刻显示窗体 → 后台补活」编排，
 //  任何可能阻塞超过 10ms 的动作都不允许出现在 Application.Run 之前。
@@ -16,7 +16,7 @@ using Rem.Core;
 public static class Program
 {
     /// <summary>应用版本：配置文件、窗口标题、日志首行统一取这里。</summary>
-    public const string Version = "3.1.3";
+    public const string Version = "3.2.0";
 
     /// <summary>单实例互斥体名（Local\ 作用域，多用户会话互不干扰）。</summary>
     private const string MutexName = "Local\\REM-GUI-Single-7F1C4A2E";

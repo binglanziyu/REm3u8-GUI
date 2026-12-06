@@ -1,4 +1,4 @@
-﻿// =====================================================================
+// =====================================================================
 //  UI\MainForm.Job.cs — MainForm 的任务生命周期与进度轮询分区（partial 拆分）
 //  纯代码搬移，逻辑与行为与原 MainForm.cs 完全一致
 // =====================================================================
@@ -65,7 +65,8 @@ namespace Rem.UI
                 preResult = null;
                 state = RunState.Idle;
                 btnStart.Enabled = true;
-                btnStop.Enabled = false;
+                // 预检被取消：队列里这一条不能继续挂在「运行中」，否则整队会卡死不再推进
+                MarkCurrentStopped();
                 log.Warn(">> 已取消预检");
                 SetStatus("已取消预检", Theme.Orange);
                 return;
@@ -80,6 +81,7 @@ namespace Rem.UI
         private void ResumeJob()
         {
             resumeReady = false;
+            ResumeQueueItem();
             if (!string.IsNullOrEmpty(currentResumeFile) && File.Exists(currentResumeFile))
             {
                 LoadResumeFile(currentResumeFile);

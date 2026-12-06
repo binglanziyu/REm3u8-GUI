@@ -604,11 +604,18 @@ namespace Rem.Tests
             Eq(50, p.Done, "同帧以计数为准 Done");
             Eq(50, p.PercentInt, "同帧忽略虚高百分比");
 
-            // 纯百分比帧（合并阶段只刷 %）：满 100 时把计数拉齐
+            // 纯百分比帧：下载阶段已有「N/M」基准时不采信——RE 途中会刷子任务自己的 100.0%，
+            // 采信它会把进度条顶满再打回来。进入后处理（PostPhase）后才是唯一进度源
             p.Reset();
             p.Feed("0/40", out spd);
             p.Feed("100.0%", out spd);
-            Eq(40, p.Done, "纯百分比满 100 时计数拉齐");
+            Eq(0, p.Done, "下载阶段纯百分比帧不覆盖分片计数");
+            Eq(0, p.PercentInt, "下载阶段子任务 100% 不把进度条顶满");
+            p.PostPhase = true;
+            p.Feed("100.0%", out spd);
+            Eq(40, p.Done, "后处理阶段纯百分比满 100 时计数拉齐");
+            p.Reset();
+            Ok(!p.PostPhase, "Reset 清掉后处理标记");
 
             // 速度解析
             p.Reset();
@@ -616,10 +623,11 @@ namespace Rem.Tests
             Ok(p.Speed.IndexOf("MB/s", StringComparison.Ordinal) >= 0, "Feed 解析速度单位");
             Eq("1.5 MB/s", p.Speed, "Feed 速度文本归一");
 
-            // 越界保护：Done > Total 时截断
+            // 越界保护：裸面板里 Done>Total 只可能来自数字噪声（两段编号拼在一起），
+            // 这类行不再吃进进度；同帧带百分号的正式面板仍走 Apply 的内部截断
             p.Reset();
-            p.Feed("60/50", out spd);
-            Eq(50, p.Done, "Done 超 Total 时截断");
+            Ok(!p.Feed("60/50", out spd), "Done 超 Total 的裸数字串不认作进度");
+            Eq(0, p.Done, "噪声行不写入 Done");
 
             // 文本与重置
             p.Reset();
@@ -638,7 +646,100 @@ namespace Rem.Tests
             p.Reset();
             p.Feed("5/3 20.0%", out spd);
             Ok(p.MainText.StartsWith("3/3", StringComparison.Ordinal) && p.PercentInt == 100,
-               "Done 超 Total 时主文案与百分比同步截断到 100%");
+               "Done 超 Total 时主文案与百分比同步截断到 100%");
+
+            // 重定向后进度帧之间既无换行也无回车，832 帧粘成一条几十 KB 的长行。
+            // 必须只取最后一帧，否则界面永远定格在首帧的 0/64 0.00%
+            p.Reset();
+            string glue = "";
+            for (int i = 0; i < 50; i++) glue += "0/64 0.00% 0.00Bps --:--:-- ";
+            glue += "37/64 57.81% 512KBps 00:01:12";
+            Ok(p.Feed(glue, out spd), "粘连长行仍识别为进度帧");
+            Eq(37, p.Done, "粘连长行取最后一帧的 Done");
+            Eq(64, p.Total, "粘连长行取最后一帧的 Total");
+            Eq("00:01:12", p.Eta, "粘连长行从末帧之后取剩余时间");
+
+            // URL 里到处是「数字/数字」，绝不能被当成分片计数
+            p.Reset();
+            Ok(!p.Feed("https://rr.rxjhwl.com/202612061038/64649c585fb2f2a10f521ca49c2d9281/20261202/90054550/hls/index.m3u8", out spd),
+               "下载链接行不算进度帧");
+            Eq(0, p.Total, "下载链接不污染 Total");
+            Ok(!p.Feed("202612061038/64649c585", out spd), "超量级数字串不认作分片计数");
+
+            // ETA：占位与日志时间戳都不能显示成剩余时间
+            p.Reset();
+            p.Feed("5/64 7.81% 0.00Bps --:--:--", out spd);
+            Eq("", p.Eta, "ETA 占位 --:--:-- 不显示");
+            p.Reset();
+            p.Feed("5/64 7.81% 12:30:45.856", out spd);
+            Eq("", p.Eta, "日志时间戳的毫秒尾巴不被当成 ETA");
+
+            // 完成帧不再挂速率与剩余时间
+            p.Reset();
+            p.Feed("1/2 1.0MB/s 00:00:30", out spd);
+            p.Feed("2/2 100.0%", out spd);
+            Eq("", p.Speed, "完成帧清空速率");
+            Eq("", p.Eta, "完成帧清空剩余时间");
+
+            // 主文案带上剩余时间，且完成后不再显示
+            p.Reset();
+            p.Feed("5/64 7.81% 512KBps 00:01:12", out spd);
+            Ok(p.MainText.IndexOf("剩 00:01:12", StringComparison.Ordinal) >= 0, "MainText 带剩余时间");
+            p.Feed("64/64 100.0%", out spd);
+            Ok(p.MainText.IndexOf("剩", StringComparison.Ordinal) < 0, "完成后 MainText 不再显示剩余时间");
+
+            // 落盘分片数兜底：引擎计数卡住时用文件数反推，且只增不减、不越总数
+            p.Reset();
+            p.Feed("0/64 0.00%", out spd);
+            Ok(p.SyncDone(16), "SyncDone 用落盘分片数反推进度");
+            Eq(16, p.Done, "SyncDone 写入 Done");
+            Eq(25, p.PercentInt, "SyncDone 同步百分比");
+            Ok(!p.SyncDone(16), "SyncDone 不重复推进");
+            // 兜底不能自己给 100%：临时目录里还有音频/字幕分片，数冒了会把「还在跑」画成「已完成」
+            p.SyncDone(999);
+            Eq(63, p.Done, "SyncDone 超出总数时截断到 Total-1");
+            Eq(98, p.PercentInt, "SyncDone 封顶后仍不满 100%");
+
+            // 封顶时也要清掉剩余时间，不能留着旧 ETA 挂在收口前
+            p.Reset();
+            p.Feed("0/64 0.00% 512KBps 00:01:12", out spd);
+            p.SyncDone(999);
+            Eq("", p.Eta, "SyncDone 封顶时清空剩余时间");
+
+            // 单分片流没有任何"后面还有"的余量可留，兜底反而会抢在引擎前把条画满，直接不接管
+            p.Reset();
+            p.Feed("0/1 0.00%", out spd);
+            Ok(!p.SyncDone(1), "单分片流不做落盘兜底");
+            Eq(0, p.Done, "单分片流 Done 保持 0");
+
+            // 上万分片的超长 HLS：同帧带 % 的正式面板放宽上限，裸计数那条路仍守 65535
+            p.Reset();
+            Ok(p.Feed("12345/300000 4.11%", out spd), "大分片同帧面板仍识别为进度帧");
+            Eq(300000, p.Total, "大分片面板写入 Total");
+            Ok(!p.Feed("12345/300000", out spd), "大分片裸计数仍被拒绝");
+
+            // 流信息行：引擎 stdout 被重定向后常常一个计数帧都不给（实测本地 HLS 与 fMP4+AES-128 都是 0 帧），
+            // 只有「N Segments」这一行能提前给出分母；拿不到它，落盘兜底永远停在 0/?
+            p.Reset();
+            Ok(!p.Feed("Vid 1280x720 | 1500 Kbps | 60 Segments | ~03m00s", out spd),
+               "流信息行不算进度帧（仍要原样进日志）");
+            Eq(60, p.Total, "流信息行提前写入 Total");
+            Eq(0, p.Done, "流信息行不写入 Done");
+            Eq(0, p.PercentInt, "流信息行只给分母，进度仍是 0");
+            Ok(p.SyncDone(16), "拿到 Total 后落盘兜底可以接管");
+            Eq(26, p.PercentInt, "兜底按 16/60 推进");
+
+            // 已经拿到计数帧就以帧为准：后面别的轨的行不许改分母
+            p.Reset();
+            p.Feed("5/64 7.81%", out spd);
+            p.Feed("Aud | 128 Kbps | 12 Segments | ~03m00s", out spd);
+            Eq(64, p.Total, "已有基准时流信息行不覆盖 Total");
+
+            // 下载链接行里出现的 Segments 字样同样不能当分母来源
+            p.Reset();
+            p.Feed("https://cdn.example.com/a/b/8Segments/index.m3u8", out spd);
+            Eq(0, p.Total, "链接行不写 Total");
+
         }
 
         private static JVal SafeParse(string t)

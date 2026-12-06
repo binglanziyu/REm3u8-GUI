@@ -42,7 +42,6 @@ namespace Rem.UI
         private Button btnOpen;
         private Button btnAdv;
         private Button btnStart;
-        private Button btnStop;
         private Button btnClear;
         private Label lblProg;
         private Label lblSpd;
@@ -55,9 +54,10 @@ namespace Rem.UI
         private RichTextBox txtLog;
         private ThinScroll scLog;
         private ThinScroll scCmd;
-        private Panel bar;
-        // 进度条已成功收口：满格改绿，和"还没下完的绿"区分开
-        private bool barDone;
+        // 当前任务所处阶段：合并/混流阶段分片计数不再更新，队列项改画脉动进度
+        private JobPhase jobPhase = JobPhase.Idle;
+        // 不确定态的脉冲相位：由 OnTick 每拍推进，让色块在进度条上来回跑
+        private int indetPhase;
         // 完成/失败横幅：盖在日志顶部的一条整宽色带，几秒后自动收，点击可立即收
         private Panel banner;
         private Label lbBannerTitle;
@@ -77,8 +77,10 @@ namespace Rem.UI
         private int dpi = 96;
         private RunState state = RunState.Idle;
         private JobRunner runner;
-        // 暂停/失败后有可用续传：底部按钮翻成「继续」，点它接着下（无续传时保持「暂停」禁用）
+        // 暂停/失败后有可用续传（按钮已撤，续传入口在队列右键「继续下载」）
         private bool resumeReady = false;
+        // 右键「取消任务」：区分"用户取消"与"用户暂停"，两者都要杀进程但收口不同
+        private bool cancelRequested = false;
         private readonly Progress prog = new Progress();
         private BuiltArgs currentArgs;
         private string currentResumeFile = "";
@@ -177,6 +179,8 @@ namespace Rem.UI
             BuildEngineCard();
             BuildLogCard();
             BuildFooter();
+            // 左栏任务队列最后搭：它要把上面四个分区整体搬进右栏容器
+            BuildQueueUi();
 
             ResumeLayout(false);
 

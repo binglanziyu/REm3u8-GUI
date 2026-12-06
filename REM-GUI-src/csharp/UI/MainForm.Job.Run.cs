@@ -1,4 +1,4 @@
-﻿// =====================================================================
+// =====================================================================
 //  UI\MainForm.Job.Run.cs — MainForm 的任务启动 / 预检分区（partial 拆分）
 //  纯代码搬移，逻辑与行为与拆分前完全一致（重构方案第 2 章）
 // =====================================================================
@@ -20,20 +20,7 @@ namespace Rem.UI
     {
         private void OnStart()
         {
-            if (state != RunState.Idle)
-            {
-                SetStatus("任务进行中，请先暂停", Theme.Orange);
-                return;
-            }
-
-            // 用户新开任务：清空上一轮自动补片状态，避免接续标记串到新任务
-            patchStage = 0;
-            sawJobFailed = false;
-            decryptHintShown = false;
-            sawAuthFailed = false;
-            authHintShown = false;
-            lastTmp = "";
-
+            // 运行中再点「开始」= 入队（补片状态机在 StartItem 里起跑前统一清零，这里不再重复清）
             string url = Safe.UrlFirst(txtUrl.Text);
             if (url.Length == 0)
             {
@@ -92,16 +79,12 @@ namespace Rem.UI
             string ff = AppPaths.FindTool(AppPaths.FFmpegName);
             if (ff.Length == 0) log.Warn(">> 未找到 ffmpeg.exe，混流可能失败");
 
-            log.OpenFile(Path.Combine(AppPaths.LogDir, "gui_" + DateTime.Now.ToString("yyyyMMdd") + ".log"));
+            if (state == RunState.Idle)
+                log.OpenFile(Path.Combine(AppPaths.LogDir, "gui_" + DateTime.Now.ToString("yyyyMMdd") + ".log"));
 
-            if (cfg.Smart && !cfg.SkipDownload && !IsSocksProxy(cfg.Proxy))
-            {
-                StartPrecheck(url, dir, exe, ff);
-            }
-            else
-            {
-                BeginRun(null, url, dir, exe, ff, "");
-            }
+            // 校验通过就进队列：空闲则立刻开跑，忙则排在后面，由 TryAdvanceQueue 依次推进
+            ResetQueueHold();
+            EnqueueJob(url, dir, exe, ff);
         }
 
         private static bool IsSocksProxy(string proxy)
@@ -125,9 +108,6 @@ namespace Rem.UI
             // 预检本身可能耗时十几秒（清单 15s 超时 + 首尾分片各 10s 探测），
             // 必须让“停止”从预检一开始就可用，否则用户只能干等（D4）
             btnStart.Enabled = false;
-            btnStop.Enabled = true;
-            btnStop.Text = "暂停";
-            btnStop.ForeColor = Theme.Red;
             resumeReady = false;
             SetStatus("预检中…", Theme.Blue);
             log.Dim(">> 预检：" + Mask.Secret(url));
@@ -166,7 +146,6 @@ namespace Rem.UI
                 preBusy = false;
                 if (state != RunState.Idle) state = RunState.Idle;
                 btnStart.Enabled = true;
-                btnStop.Enabled = false;
                 return;
             }
 
@@ -185,7 +164,6 @@ namespace Rem.UI
                 SetStatus("预检未通过", Theme.Red);
                 state = RunState.Idle;
                 btnStart.Enabled = true;
-                btnStop.Enabled = false;
                 return;
             }
 
@@ -199,7 +177,6 @@ namespace Rem.UI
                         SetStatus("已取消");
                         state = RunState.Idle;
                         btnStart.Enabled = true;
-                        btnStop.Enabled = false;
                         return;
                     }
                     if (f.AutoBest)
@@ -249,7 +226,9 @@ namespace Rem.UI
                     log.Warn(">> 传入的临时目录不属于本次任务，已忽略并重新开始：" + args.TmpRejected);
                     SetStatus("临时目录非本任务所有，已改为从头下载", Theme.Orange);
                 }
-                txtCmd.Text = MaskPreview(args.CommandLine);
+                // 命令行只做兜底展示：详情面板有选中任务时优先显示任务详情
+            lastCmdText = MaskPreview(args.CommandLine);
+            if (jobList == null || string.IsNullOrEmpty(jobList.SelectedId)) txtCmd.Text = lastCmdText;
 
                 // 记下本次任务的原始参数：自动补片续跑要用同一份 url / 目录 / 引擎 / 临时目录
                 lastUrl = url;
@@ -260,6 +239,13 @@ namespace Rem.UI
                 lastTmp = args.TmpDir;
                 lastReLog = reLog;
 
+                // 引擎按最终产物名落盘：队列里的名字要以它为准，双击打开才不会找不到文件
+                if (currentItem != null)
+                {
+                    currentItem.Name = args.SaveName;
+                    currentItem.Dir = dir;
+                }
+
                 runner = new JobRunner();
                 if (!runner.Start(exe, args, dir, log))
                 {
@@ -267,24 +253,24 @@ namespace Rem.UI
                     runner = null;
                     state = RunState.Idle;
                     btnStart.Enabled = true;
-                    btnStop.Enabled = false;
                     SetStatus("引擎启动失败", Theme.Red);
+                    FailItem(currentItem, "引擎启动失败");
                     return;
                 }
 
                 jobIndex++;
                 jobStart = DateTime.Now;
                 prog.Reset();
-                barDone = false;
+                // 每次起跑都从下载阶段算起：上一轮的合并态不能继承，
+                // 否则新一轮一开局进度条就画成不确定态
+                jobPhase = JobPhase.Download;
+                indetPhase = 0;
                 lblStatus.Font = Theme.Ui(9F);   // 上一次成功的加粗收回去，状态栏长度不跳
                 SetTitleState(null);            // 标题也从"✔ 下载完成"复位回正常
                 HideBanner();
                 RefreshProgressUi();
                 state = RunState.Running;
                 btnStart.Enabled = false;
-                btnStop.Enabled = true;
-                btnStop.Text = "暂停";
-                btnStop.ForeColor = Theme.Red;
                 resumeReady = false;
                 SetStatus("下载中 " + args.SaveName, Theme.Accent);
                 log.Info(">> 开始任务 #" + jobIndex + "：" + args.SaveName);
@@ -297,8 +283,8 @@ namespace Rem.UI
                 log.Err("启动失败：" + ex.Message);
                 state = RunState.Idle;
                 btnStart.Enabled = true;
-                btnStop.Enabled = false;
                 SetStatus("启动失败", Theme.Red);
+                FailItem(currentItem, "启动失败：" + ex.Message);
             }
         }
     }

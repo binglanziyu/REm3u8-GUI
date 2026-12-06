@@ -119,13 +119,15 @@ namespace Rem.UI
         private void BuildLogCard()
         {
             // ---- 工具行 ----
-            btnAdv = NewButton("高级设置…", 8, 244, 96, false);
+            // 最左 24px 留给队列开合箭头（见 BuildQueueToggle），本行其余控件整体右移避让，
+            // 右端「赞助一下~」仍收在客户区右沿以内（496），不压边
+            btnAdv = NewButton("高级设置…", 38, 244, 96, false);
             btnAdv.Click += delegate (object s, EventArgs e) { OnAdv(); };
 
             lnkUpdate = new LinkLabel();
             lnkUpdate.Text = "检查更新";
             lnkUpdate.AutoSize = true;
-            lnkUpdate.Location = new Point(S(112), S(250));
+            lnkUpdate.Location = new Point(S(142), S(250));
             Theme.StyleLink(lnkUpdate);
             lnkUpdate.LinkClicked += delegate (object s, LinkLabelLinkClickedEventArgs e) { OnUpdateLink(); };
             Controls.Add(lnkUpdate);
@@ -133,17 +135,18 @@ namespace Rem.UI
             lblUpd = new Label();
             lblUpd.Text = "引擎状态未知";
             lblUpd.AutoSize = false;
+            lblUpd.AutoEllipsis = true;
             lblUpd.TextAlign = ContentAlignment.MiddleLeft;
             lblUpd.ForeColor = Theme.Dim;
             lblUpd.Font = Theme.Ui(8.5F);
-            lblUpd.Location = new Point(S(184), S(249));
-            lblUpd.Size = new Size(S(196), S(20));
+            lblUpd.Location = new Point(S(200), S(249));
+            lblUpd.Size = new Size(S(172), S(20));
             Controls.Add(lblUpd);
 
             lnkClean = new LinkLabel();
             lnkClean.Text = "清理日志";
             lnkClean.AutoSize = true;
-            lnkClean.Location = new Point(S(390), S(250));
+            lnkClean.Location = new Point(S(382), S(250));
             Theme.StyleLink(lnkClean);
             lnkClean.LinkClicked += delegate (object s, LinkLabelLinkClickedEventArgs e) { OnCleanLogs(); };
             Controls.Add(lnkClean);
@@ -153,7 +156,7 @@ namespace Rem.UI
             lnkSponsor = new LinkLabel();
             lnkSponsor.Text = "赞助一下~";
             lnkSponsor.AutoSize = true;
-            lnkSponsor.Location = new Point(S(444), S(250));
+            lnkSponsor.Location = new Point(S(438), S(250));
             Theme.StyleLink(lnkSponsor);
             lnkSponsor.LinkColor = Theme.Orange;
             lnkSponsor.VisitedLinkColor = Theme.Orange;
@@ -181,17 +184,14 @@ namespace Rem.UI
             lblSpd.Size = new Size(S(184), S(20));
             Controls.Add(lblSpd);
 
-            bar = new Panel();
-            bar.Location = new Point(S(8), S(296));
-            bar.Size = new Size(S(488), S(4));
-            bar.BackColor = Theme.Field;
-            bar.Paint += OnPaintBar;
-            Controls.Add(bar);
+            // 客户端进度条已撤掉：进度改由左侧队列每一项右侧的跳动百分比承担
 
             // ---- 日志 ----
             txtLog = new RichTextBox();
             txtLog.Location = new Point(S(8), S(306));
-            txtLog.Size = new Size(S(488), S(348));
+            // 底部的命令行预览升级成「任务详情面板」（点队列任务显示状态/产物/详细报错），
+            // 日志让出 56px 高度给它，整体窗口高度不变
+            txtLog.Size = new Size(S(488), S(292));
             txtLog.BackColor = Theme.LogBg;
             txtLog.ForeColor = Theme.Text;
             txtLog.BorderStyle = BorderStyle.None;
@@ -275,8 +275,9 @@ namespace Rem.UI
         {
             // ---- 命令行预览 ----
             txtCmd = new TextBox();
-            txtCmd.Location = new Point(S(8), S(658));
-            txtCmd.Size = new Size(S(488), S(30));
+            // 任务详情面板：点左侧队列里的任务，这里给出状态 / 产物 / 耗时 / 详细报错（含引擎尾部日志）
+            txtCmd.Location = new Point(S(8), S(602));
+            txtCmd.Size = new Size(S(488), S(88));
             txtCmd.Multiline = true;
             txtCmd.ReadOnly = true;
             txtCmd.ScrollBars = ScrollBars.Vertical;
@@ -307,15 +308,10 @@ namespace Rem.UI
                 delegate (object s, EventArgs e) { OnCopyAppRelease(); });
             Controls.Add(lblStatus);
 
-            btnClear = NewButton("清屏", 306, 695, 54, false);
+            // 「暂停 / 继续 / 取消」已整体搬进左侧队列的右键菜单：底部只留「清屏 / 开始下载」，
+            // 按钮不再随任务状态变形（老版会在「暂停 / 继续」之间翻转，容易误点）
+            btnClear = NewButton("清屏", 364, 695, 54, false);
             btnClear.Click += delegate (object s, EventArgs e) { ClearLog(); };
-            btnStop = NewButton("暂停", 364, 695, 60, false);
-            // 「暂停」与"打开/高级设置"同底色同描边，只把文字换成红色区分语义；
-            // 任务暂停/失败且有续传时按钮翻成绿字「继续」，点它接着下，不靠拖 resume 文件
-            btnStop.ForeColor = Theme.Red;
-            btnStop.FlatAppearance.BorderColor = Theme.BorderStrong;
-            btnStop.Click += delegate (object s, EventArgs e) { OnStop(); };
-            btnStop.Enabled = false;
             btnStart = NewButton("开始下载", 428, 695, 68, true);
             btnStart.Click += delegate (object s, EventArgs e) { OnStart(); };
         }
@@ -384,7 +380,8 @@ namespace Rem.UI
             tip.SetToolTip(txtSpeed, "限速（M/s）：整数最多 3 位、小数最多 3 位，相当于可填到 1KB/s 精度；填 0 表示不限速");
             tip.SetToolTip(btnEngine, "当前下载引擎；点开可切换版本、选外部 exe、打开引擎目录");
             tip.SetToolTip(btnAdv, "开关类选项、代理、请求头与额外参数");
-            tip.SetToolTip(txtCmd, "实际下发给 N_m3u8DL-RE 的完整命令行（只读；KEY/IV 显示为 * 打码，其余与实际下发一致）");
+            tip.SetToolTip(btnQueueToggle, queueHidden ? "展开任务队列" : "收起任务队列");
+            tip.SetToolTip(txtCmd, "点左侧任意任务：显示它的状态、产物和详细报错；没选中任务时显示最近一次下发的命令行（KEY/IV 已打码）");
             tip.SetToolTip(lnkClean, "删除历史日志文件，当前会话日志保留");
             tip.SetToolTip(lnkSponsor, "开源不易，请作者喝杯咖啡（微信扫码）");
             tip.SetToolTip(lnkUpdate, "检查 N_m3u8DL-RE 是否有新版本");
@@ -404,22 +401,6 @@ namespace Rem.UI
             b.TabStop = false;
             Controls.Add(b);
             return b;
-        }
-
-        private void OnPaintBar(object sender, PaintEventArgs e)
-        {
-            e.Graphics.Clear(Theme.Field);
-            // 成功收口后整条满格并换成更亮的绿：一眼就能和"下到一半"区分开
-            int pct = barDone ? 100 : prog.PercentInt;
-            int w = bar.Width * pct / 100;
-            if (w <= 0) return;
-            // 渐变而非纯色：进度条在深底上更有层次，也避免和主按钮抢同一块色
-            Color from = barDone ? Theme.Green : Theme.AccentHover;
-            using (System.Drawing.Drawing2D.LinearGradientBrush b = new System.Drawing.Drawing2D.LinearGradientBrush(
-                new Rectangle(0, 0, Math.Max(w, 1), Math.Max(bar.Height, 1)), from, Theme.AccentLight, 0F))
-            {
-                e.Graphics.FillRectangle(b, 0, 0, w, bar.Height);
-            }
         }
 
         /// <summary>标题栏带上状态：最小化到任务栏、Alt+Tab 缩略图里也能立刻看出跑完没有。</summary>
@@ -463,5 +444,6 @@ namespace Rem.UI
             bannerUntil = DateTime.MinValue;
             if (banner != null && !banner.IsDisposed) banner.Visible = false;
         }
+
     }
 }

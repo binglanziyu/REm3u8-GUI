@@ -40,6 +40,10 @@ namespace Rem.UI
                     if (runner.HasExited) CompleteJob();
                 }
             });
+            // 引擎分片计数不动、但分片确实在落盘时，用临时目录里的文件数反推进度（500ms 一采）
+            Step("parts", delegate () { if (ticks % 5 == 0) SamplePartsProgress(); });
+            // 队列心跳：同步当前项进度、空闲时推进下一条、给列表里的跳动百分比喂相位
+            Step("queue", delegate () { OnQueueTick(); });
             Step("precheck", delegate ()
             {
                 if (state == RunState.Precheck && !preBusy && preDone) ConsumePrecheck();
@@ -108,10 +112,23 @@ namespace Rem.UI
                     SetStatus("日志未落盘：写文件失败，界面日志仍可用", Theme.Orange);
                     return;
                 }
+                if (state == RunState.Running && jobPhase == JobPhase.Post)
+                {
+                    // 不确定态要动起来才有「在干活」的观感：每拍推进一次脉冲相位并重绘
+                    indetPhase++;
+                    // 相位只在极端长跑时才回绕：阈值太低（原来 1000 拍≈8 分钟）会让色块在
+                    // 合并阶段中途跳回起点，看着像从头又跑一遍
+                    if (indetPhase > 100000) indetPhase = 0;
+                }
                 if (state == RunState.Running && ticks % 5 == 0)
                 {
                     TimeSpan el = DateTime.Now - jobStart;
-                    if (el.TotalSeconds >= 1) SetStatus("下载中 " + currentName() + "   " + FormatDuration(el), Theme.Accent);
+                    if (el.TotalSeconds >= 1)
+                    {
+                        // 阶段要说出来：合并/混流时还写「下载中」，用户会以为下载卡住了
+                        string phase = jobPhase == JobPhase.Post ? "合并/混流中 " : "下载中 ";
+                        SetStatus(phase + currentName() + "   " + FormatDuration(el), Theme.Accent);
+                    }
                 }
             });
         }
@@ -139,6 +156,52 @@ namespace Rem.UI
         {
             if (t.TotalHours >= 1) return ((int)t.TotalHours) + ":" + t.ToString("mm\\:ss");
             return t.ToString("mm\\:ss");
+        }
+
+        /// <summary>
+        /// 兜底进度：某些流（实测 fMP4 + AES-128）引擎的进度帧全程停在 0/N，
+        /// 只有临时目录里落盘的分片数是真的。只在「引擎超过 2 秒没报过新帧」时接管，
+        /// 正常流永远走不到这里，不会和引擎自己的计数打架。
+        /// </summary>
+        private void SamplePartsProgress()
+        {
+            if (state != RunState.Running) return;
+            if (jobPhase != JobPhase.Download) return;
+            if (prog.Total <= 0) return;
+            if ((DateTime.Now - prog.LastFrameAt).TotalSeconds < 2) return;
+            string dir = currentArgs == null ? "" : currentArgs.TmpDir;
+            int n = CountSegments(dir);
+            if (n <= 0) return;
+            if (prog.SyncDone(n)) RefreshProgressUi();
+        }
+
+        /// <summary>
+        /// 数临时目录里已落盘的分片：只认媒体分片扩展名。
+        /// .json/.m3u8/.txt 这些元数据不算，否则总数 64 的流会被数成几百，进度条直接冲出 100%。
+        /// </summary>
+        private static int CountSegments(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+                // 流式枚举：分片上万的流用 GetFiles 会一次分配上万个字符串，每 500ms 一次全是 GC 压力。
+                // 必须递归：引擎把分片放在临时目录下的同名子目录里（实测 ...\.parts\<n>\<n>\0____\00.ts），
+                // 只数顶层永远得到 0，兜底进度会彻底失效
+                int n = 0;
+                foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    string ext = Path.GetExtension(file);
+                    if (ext.Length == 0) continue;
+                    ext = ext.ToLowerInvariant();
+                    if (ext != ".ts" && ext != ".m4s" && ext != ".m4a" && ext != ".m4v"
+                        && ext != ".aac" && ext != ".mp4" && ext != ".mp3") continue;
+                    // 预分配的空壳文件不计入：只有真的收到数据才算下一个分片
+                    try { if (new FileInfo(file).Length > 0) n++; }
+                    catch (Exception __ex) { Note.Swallow(__ex); }
+                }
+                return n;
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); return 0; }
         }
     }
 }
