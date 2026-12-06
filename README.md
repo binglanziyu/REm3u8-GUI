@@ -2,7 +2,7 @@
 
 # REm3u8-GUI
 
-**把 N_m3u8DL-RE 的参数表，变成一张能看懂的表单。**
+**N_m3u8DL-RE 的可视化操作界面，。**
 
 ![Version](https://img.shields.io/badge/version-3.1.3-2ea043?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square)
