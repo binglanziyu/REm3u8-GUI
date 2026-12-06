@@ -15,8 +15,9 @@ namespace Rem.UI
     /// 设计取舍：前台那条链路（currentItem + runner + 预检 + 自动补片 + 横幅）逻辑非常重，
     /// 直接把它复制成 N 份会同时放大状态机面积和回归风险。这里改成「前台 1 条 + 后台 N 条」：
     /// - 前台：仍然是老链路，预检 / 自动补片 / 续传探测 / 进度横幅全保留，永远是队列里的第一条；
-    /// - 后台：只保留「起跑 → 收行 → 判定成功失败」最小闭环，不做补片，失败原因写进任务的 ErrDetail，
-    ///   用户右键「继续」时按残留分片续传。
+    /// - 后台：「起跑 → 收行 → 判定 → 坏片补片 → 收尾」闭环。补片与前台同口径
+    ///   （1/2 重新拉清单、保留已下载分片只补缺的；2/2 用相邻分片顶替后再合并），
+    ///   状态机挂在每条槽自己身上，互不串台；补片也救不回来时才判失败并把原因写进 ErrDetail。
     /// 这样 MaxParallel=1 时行为与老版本完全一致，>1 时才多出后台槽。
     /// </summary>
     public sealed partial class MainForm
@@ -35,6 +36,9 @@ namespace Rem.UI
             public int Seq;
             public string LastErr = "";
             public readonly List<string> Tail = new List<string>();
+            public int PatchStage;    // 坏片补片状态机（每条槽独立）：0 未补 / 1 已续传重拉 / 2 已顶替
+            public bool SawFail;      // 引擎吐过失败信号（exit=0 也会出现，只看退出码会误判成功）
+            public bool AuthFailed;   // 链接鉴权失效：补片救不了链接，直接跳过状态机
         }
 
         private readonly List<BgSlot> bgSlots = new List<BgSlot>();
@@ -202,7 +206,8 @@ namespace Rem.UI
                     int code;
                     if (!r.HasExited) continue;
                     if (!r.TryFinish(out code)) continue;
-                    FinishBg(s, code);
+                    // 返回 false = 坏片补片已把这槽重新起跑，槽位继续占用，等下一拍再收行
+                    if (!FinishBg(s, code)) continue;
                 }
                 catch (Exception ex)
                 {
@@ -241,12 +246,19 @@ namespace Rem.UI
             s.Tail.Add(t);
             if (s.Tail.Count > 40) s.Tail.RemoveAt(0);
             if (looksErr) s.LastErr = t;
+
+            // 失败信号与前台同口径下沉在 FailSignals：引擎对坏片/合并失败一律返回 exit=0，
+            // 只看退出码会把该补片的任务判成成功、连带删掉续传与分片
+            if (s.AuthFailed) return;
+            if (LooksLikeAuthFailure(t)) { s.AuthFailed = true; return; }
+            if (LooksLikeEngineFailure(t)) s.SawFail = true;
         }
 
-        private void FinishBg(BgSlot s, int code)
+        /// <summary>收尾；返回 false 表示坏片补片已把这条任务重新起跑，槽位继续占用。</summary>
+        private bool FinishBg(BgSlot s, int code)
         {
             JobItem it = s.Item;
-            if (it == null || store == null) return;
+            if (it == null || store == null) return true;
 
             TimeSpan el = DateTime.Now - s.Start;
             if (el.TotalSeconds < 0) el = TimeSpan.Zero;
@@ -254,7 +266,11 @@ namespace Rem.UI
             string product = FindProduct(it);
             // 只解析不下载（SkipDownload）时本来就不该有产物，不能按"未生成产物"判失败
             bool skipDownload = cfg != null && cfg.SkipDownload;
-            bool ok = !killed && !s.Cancelling && code == 0 && (product.Length > 0 || skipDownload);
+            bool noProduct = !killed && !skipDownload && product.Length == 0;
+            // 失败判定与前台同口径：退出码非 0 / 引擎失败信号（坏片、合并混流失败）/ 该有产物却没有
+            bool jobFailed = !killed && !s.Cancelling && (code != 0 || s.SawFail || noProduct);
+            bool ok = !killed && !s.Cancelling && code == 0 && !jobFailed
+                      && (product.Length > 0 || skipDownload);
 
             it.Speed = "";
             it.Post = false;
@@ -297,7 +313,14 @@ namespace Rem.UI
             }
             else
             {
-                string why = code != 0 ? ("退出码 " + code) : (product.Length == 0 ? "未生成产物文件" : "引擎报错");
+                string why = code != 0 ? ("退出码 " + code)
+                    : (noProduct ? "未生成产物文件" : "引擎报错（坏片或合并失败）");
+                // 先补片再判死：补片是"重来一次"，能救回来就不该让用户右键「继续下载」自己动手
+                if (TryPatchBg(s, why))
+                {
+                    // 槽位继续占用：已经把这条任务重新起跑了
+                    return false;
+                }
                 it.State = JobState.Fail;
                 it.Pct = Math.Max(0, s.Prog.PercentInt);
                 it.Err = why;
@@ -311,6 +334,152 @@ namespace Rem.UI
             RefreshQueue();
             SaveJobsNow();
             RefreshDetail();
+            return true;
+        }
+
+        /// <summary>
+        /// 并行槽的自动补片，与前台 TryAutoPatch 同口径：状态机存在槽位上，每条任务互不串台。
+        /// 1/2 → 同一份参数续跑（引擎按临时目录只补缺的分片，刻意不加 --skip-download：
+        /// 本机引擎下它会静默假成功，等于没补）；2/2 → 用前后相邻分片顶替掉残片后再合并。
+        /// 返回 true 表示补片已重新起跑。
+        /// </summary>
+        private bool TryPatchBg(BgSlot s, string reason)
+        {
+            if (cfg == null || !cfg.AutoPatch) return false;
+            if (s.PatchStage >= 2) return false;
+
+            // 鉴权/网络失效不是残片：补片只会拿同一条过期链接再撞一次 403，
+            // 白等一轮重试后报同样的错，还容易被误读成源站坏片
+            if (s.AuthFailed)
+            {
+                s.AuthFailed = false;
+                log.Warn(">> 并行补片 #" + s.Seq + " 跳过：链接鉴权失效或已过期（HTTP 401/403），补片救不了链接本身的问题，请刷新 Cookie/Header 后重新开始");
+                return false;
+            }
+
+            string tmp = s.Args == null ? "" : s.Args.TmpDir;
+            if (string.IsNullOrEmpty(tmp) || !Directory.Exists(tmp))
+            {
+                log.Dim(">> 并行补片 #" + s.Seq + "：没有可用的分片目录，跳过");
+                return false;
+            }
+
+            if (s.PatchStage == 0)
+            {
+                s.PatchStage = 1;
+                s.SawFail = false;
+                log.Warn(">> 并行补片 1/2 #" + s.Seq + "：" + reason + "，重新拉取清单，保留已下载分片只补缺的部分");
+                return RestartBg(s);
+            }
+
+            s.PatchStage = 2;
+            s.SawFail = false;
+            log.Warn(">> 并行补片 2/2 #" + s.Seq + "：重新下载后仍有缺失，改用前后相邻分片顶替");
+
+            PatchReport pr;
+            try
+            {
+                pr = SegmentPatcher.Patch(tmp, true, log, cfg.PatchPercent);
+            }
+            catch (Exception ex)
+            {
+                log.Err(">> 并行补片异常 #" + s.Seq + "：" + ex.Message);
+                return false;
+            }
+            if (pr == null || pr.Patched == 0)
+            {
+                log.Warn(">> 并行补片 #" + s.Seq + " 结果：" + (pr == null ? "无" : pr.Summary) + "，无法继续");
+                return false;
+            }
+            // 口径：未下载是干净空位（顶替补齐还能续传换回真片），残片才是真坏料，残片率超限才放弃
+            if (pr.Bad > 0 || pr.Absent > 0)
+            {
+                log.Dim(">> 并行补片口径 #" + s.Seq + "：未下载 " + pr.Absent + " 片（无文件，直接顶替）、已落盘残损 "
+                        + pr.Bad + " 片（按 AES 长度/Tail 对齐判坏，超残片率上限才放弃）");
+            }
+            log.Ok(">> 并行补片 #" + s.Seq + " 结果：" + pr.Summary + "，分片已补齐，继续合并");
+            return RestartBg(s);
+        }
+
+        /// <summary>
+        /// 补片续跑：复用同一槽位与同一份参数（url / 目录 / 名字 / 临时分片目录），
+        /// 只把引擎重新起跑，日志换新文件、补片状态机保留。不占用新的并发额度。
+        /// </summary>
+        private bool RestartBg(BgSlot s)
+        {
+            JobItem it = s.Item;
+            if (it == null) return false;
+
+            string exe = ResolveEngineExe();
+            if (exe.Length == 0 || !File.Exists(exe))
+            {
+                log.Err(">> 并行补片 #" + s.Seq + " 启动失败：未找到引擎");
+                return false;
+            }
+            string ff = AppPaths.FindTool(AppPaths.FFmpegName);
+            string dir = it.Dir;
+            if (string.IsNullOrEmpty(dir)) dir = DefaultSaveDir();
+            string tmp = s.Args == null ? "" : s.Args.TmpDir;
+
+            if (s.Runner != null)
+            {
+                try { s.Runner.Dispose(); } catch (Exception __ex) { Note.Swallow(__ex); }
+                s.Runner = null;
+            }
+
+            bgSeq++;
+            string reLog = Path.Combine(AppPaths.LogDir,
+                "re_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_bg" + bgSeq + ".log");
+
+            BuiltArgs args;
+            JobRunner r = new JobRunner();
+            try
+            {
+                args = ArgBuilder.Build(cfg, it.Url, dir, it.Name, exe, ff, reLog, tmp, "");
+                // P1-1 同口径：临时目录不归本任务时 Build 会丢掉它并重建，必须让用户看见原因
+                if (args.TmpRejected.Length > 0)
+                    log.Warn(">> 并行补片 #" + s.Seq + "：临时目录不属于本任务，已从头下载 " + args.TmpRejected);
+                if (!r.Start(exe, args, dir, null))
+                {
+                    r.Dispose();
+                    log.Err(">> 并行补片 #" + s.Seq + " 启动失败：引擎未能起跑");
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                try { r.Dispose(); } catch (Exception __ex) { Note.Swallow(__ex); }
+                log.Err(">> 并行补片 #" + s.Seq + " 启动失败：" + ex.Message);
+                return false;
+            }
+
+            s.Runner = r;
+            s.Args = args;
+            s.LogPath = reLog;
+            s.Start = DateTime.Now;
+            s.ResumeFile = WriteResume(args, tmp);
+            s.LastErr = "";
+            s.Tail.Clear();
+            s.Stopping = false;
+            s.Cancelling = false;
+            s.Prog.Reset();
+
+            it.State = JobState.Running;
+            it.Name = args.SaveName;
+            it.Dir = dir;
+            it.Pct = 0;
+            it.Speed = "";
+            it.Err = "";
+            it.ErrDetail = "";
+            it.Post = false;
+            it.Finished = DateTime.MinValue;
+
+            log.Info(">> 并行任务 #" + s.Seq + " 补片续跑：" + args.SaveName);
+            log.Dim(">> " + MaskPreview(args.CommandLine));
+            RefreshQueue();
+            SaveJobsDebounced();
+            RefreshDetail();
+            return true;
         }
 
         private static string BuildTail(BgSlot s, string why)

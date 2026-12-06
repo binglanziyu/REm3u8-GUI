@@ -81,3 +81,4 @@ dist/update.json
 # ---------- 探针/验证残留（本地跑 e2e 产生，不入库）----------
 REM-GUI-src/temp/
 temp/
+REM-GUI-src/dist/
