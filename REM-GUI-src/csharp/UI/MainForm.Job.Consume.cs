@@ -57,11 +57,25 @@ namespace Rem.UI
             Thread t = thDrain;
             thDrain = null;
             if (t == null) return;
+            bool exited = false;
             try
             {
-                if (t != Thread.CurrentThread) t.Join(ms);
+                if (t == Thread.CurrentThread) return;
+                exited = t.Join(ms);
+                if (!exited)
+                {
+                    // Join 超时不等于线程已停：它可能正卡在 DrainBatch 或一次渲染回调里。
+                    // 丢掉引用就等于放任一条看不见的野线程，它会和调用方的残行补取抢同一份队列，
+                    // 顺序也保不住。再给一小段窗口，仍不退就把引用挂回去，等下一轮收尾接着 join。
+                    exited = t.Join(200);
+                }
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
+            if (!exited)
+            {
+                if (thDrain == null) thDrain = t;
+                if (log != null) log.Diag("输出消费线程未在等待窗口内退出，已留待下一轮收尾继续 join", "Drain.Stop");
+            }
         }
 
         private void DrainLoop()
@@ -182,6 +196,19 @@ namespace Rem.UI
                     Note.Swallow("MainForm.FlushJobLinesAll", ex);
                     if (log != null) log.Err(">> 日志行处理失败：" + ex.Message);
                 }
+            }
+            // 跑满轮次上限仍有积压：这些行既不能留在队列里无人处理，也不能静默丢掉。
+            // 计入丢行统计并留痕，收尾那行「共丢弃 N 行」才对得上号。
+            int flushLeft = 0;
+            lock (jobGate)
+            {
+                flushLeft = jobBacklog.Count;
+                if (flushLeft > 0) jobBacklog.Clear();
+            }
+            if (flushLeft > 0)
+            {
+                jobLinesDropped += flushLeft;
+                if (log != null) log.Warn(">> 收尾刷新到达轮次上限，仍有 " + flushLeft + " 行日志未渲染（完整内容见日志文件）");
             }
             // 积压里被丢过行，必须在日志里留痕，不能让用户以为 estimator/判定是完整的
             long dropped = Interlocked.Exchange(ref jobLinesDropped, 0);

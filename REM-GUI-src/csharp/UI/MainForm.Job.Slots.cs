@@ -414,6 +414,14 @@ namespace Rem.UI
             if (el.TotalSeconds < 0) el = TimeSpan.Zero;
             bool killed = s.Runner != null && s.Runner.WasKilled;
             string product = FindProduct(it);
+            // P2：混流收尾那一拍点暂停会命中 WasKilled——引擎其实已经正常退出、成品也已经落盘。
+            // 按「已停止」记账会让用户以为没下完（续传和分片都留着），事后还得手工收拾。
+            // 判据：退出码 0 且成品已在，就以产物为准按完成收口，并留一行痕说明改判原因。
+            if (killed && code == 0 && product.Length > 0)
+            {
+                log.Warn(">> 并行任务 #" + s.Seq + " 停止信号到达时引擎已正常退出且成品已生成，按完成处理");
+                killed = false;
+            }
             // 只解析不下载（SkipDownload）时本来就不该有产物，不能按"未生成产物"判失败
             bool skipDownload = cfg != null && cfg.SkipDownload;
 

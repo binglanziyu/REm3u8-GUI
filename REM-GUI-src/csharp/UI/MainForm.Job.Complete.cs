@@ -43,6 +43,15 @@ namespace Rem.UI
             bool killed = r.WasKilled;
             string name = currentName();
 
+            // P2：混流收尾那一拍点暂停会命中 WasKilled——引擎其实已经正常退出、成品也已经落盘。
+            // 按「已停止」记账会保留续传、把按钮翻成「继续」，用户一点就整段重下。
+            // 判据：退出码 0 且成品已在，就以产物为准按完成收口，并留一行痕说明改判原因。
+            if (killed && code == 0 && !cfg.SkipDownload && HasProduct(lastDir, name))
+            {
+                log.Warn(">> 停止信号到达时引擎已正常退出且成品已生成，本次按完成处理");
+                killed = false;
+            }
+
             // P1-9：产物等待窗口与重启退避都必须放在「置 Idle、清 runner」之前做判断——
             // 这两处都要早退重入，一旦放到收尾后半段，早退就把任务吊在半空（状态已 Idle 却没收尾）。
             // 引擎（含 ffmpeg 混流）落盘常晚于进程退出，产物未现时先等一轮而不是立刻判失败。
@@ -85,9 +94,28 @@ namespace Rem.UI
             doneDrainTicks = 0;
             int dropped = r.DroppedLines;
             r.Dispose();
-            // 读取线程退出后仍可能有残余行落到队列里，再补取一次（同样走积压，保序）
-            AppendJobLines(r.DrainBatch(0));
-            FlushJobLinesAll();
+            // 读取线程退出后仍可能有残余行落到队列里，补取必须做成有界轮询：
+            // Dispose 是非阻塞的，泵线程可能比它更晚才退干净，那最后几行就会在「补取一次」之后
+            // 才落到队列里，从此没人消费、也不进丢行统计。连续两轮取空才认为真见底。
+            int tailQuiet = 0;
+            int tailRounds = 0;
+            while (tailRounds < 16)
+            {
+                tailRounds++;
+                List<LineItem> tail = r.DrainBatch(0);
+                if (tail == null || tail.Count == 0)
+                {
+                    tailQuiet++;
+                    if (tailQuiet >= 2) break;
+                    System.Threading.Thread.Sleep(50);
+                    continue;
+                }
+                tailQuiet = 0;
+                AppendJobLines(tail);
+                FlushJobLinesAll();
+            }
+            // 收尾补取期间队列还可能继续溢出丢行，统计以最终值为准，别只报中途那一次
+            if (r.DroppedLines > dropped) dropped = r.DroppedLines;
             runner = null;
 
             state = RunState.Idle;

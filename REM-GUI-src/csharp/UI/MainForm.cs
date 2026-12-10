@@ -448,31 +448,9 @@ namespace Rem.UI
             // P2-3：无论走哪个分支，关窗都先掐掉在途的更新检查，别让镜像探测线程拖着进程退出
             CancelUpdateCheck();
 
-            if (runner != null)
+            if (state == RunState.Precheck || installBusy)
             {
-                DialogResult r = MessageBox.Show(this,
-                    "任务仍在进行，关闭窗口会终止下载。\r\n\r\n确定关闭吗？",
-                    "确认关闭", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
-                if (r != DialogResult.OK)
-                {
-                    e.Cancel = true;
-                    return;
-                }
-                // P0-4：关窗不再同步等引擎退干净（早前 Stop() 里 Kill + WaitForExit 5s + Join 3s 全压在 UI 线程上，
-                // 关窗白屏数秒）。这里只发停止信号，剩下的交给收尾线程；引擎挂在 Job 对象上，
-                // 本进程一退系统会连带结束它，不会留下孤儿进程。
-                try
-                {
-                    StopDrain(300);          // 先把日志消费线程收掉，别让它在窗体销毁后还往控件上回投
-                    runner.RequestStop();
-                    runner.Dispose();        // 非阻塞：有停止线程在跑就由它释放，否则后台回收线程收
-                    runner = null;
-                }
-                catch (Exception __ex) { Note.Swallow(__ex); }
-            }
-            else if (state == RunState.Precheck || installBusy)
-            {
-                // 预检 / 引擎安装同样是会丢结果的操作，关窗前也要问一声（下载中已在上面拦过）
+                // 预检 / 引擎安装同样是会丢结果的操作，关窗前也要问一声（下载中在下面拦）
                 DialogResult r = MessageBox.Show(this,
                     "预检或引擎安装仍在进行，关闭窗口会中断当前操作。\r\n\r\n确定关闭吗？",
                     "确认关闭", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
@@ -481,6 +459,31 @@ namespace Rem.UI
                     e.Cancel = true;
                     return;
                 }
+            }
+            else if (HasLiveWork())
+            {
+                // P0-3：判定口径由「前台 runner 是否非空」改成 HasLiveWork——还活着的并行槽也算活。
+                // 早前只认 runner，前台空闲、后台并行下载时关窗直接放行，后台槽既收不到停止信号也不落盘。
+                int bgN = BgLiveCount();
+                string tip = bgN > 0
+                    ? "仍有 " + bgN + " 个并行任务在进行，关闭窗口会终止下载。\r\n\r\n确定关闭吗？"
+                    : "任务仍在进行，关闭窗口会终止下载。\r\n\r\n确定关闭吗？";
+                DialogResult r = MessageBox.Show(this, tip,
+                    "确认关闭", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
+                if (r != DialogResult.OK)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                // P0-4：关窗仍不同步等引擎退干净。停止动作统一交给 ShutdownAllJobs：
+                // 前台与全部并行槽并行发停止请求、有界等待、逐条按「已停止」落盘，超时只记日志不卡窗。
+                try
+                {
+                    StopDrain(300);          // 先把日志消费线程收掉，别让它在窗体销毁后还往控件上回投
+                    ShutdownAllJobs(2000);
+                    runner = null;
+                }
+                catch (Exception __ex) { Note.Swallow(__ex); }
             }
             try { tick.Stop(); } catch (Exception __ex) { Note.Swallow(__ex); }
             CollectConfig();

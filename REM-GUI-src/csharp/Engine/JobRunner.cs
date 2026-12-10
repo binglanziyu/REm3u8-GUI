@@ -390,6 +390,8 @@ namespace Rem.Engine
         // Dispose 幂等标记：UI 与收尾路径都可能调过来，释放动作只做一次
         private volatile bool disposed = false;
         private Thread thStop;
+        // 收尾线程只允许起一条：UI 线程与关窗路径可能同一拍进来，判空与建线程必须在同一把锁里做
+        private readonly object stopGate = new object();
 
         // 输出泵线程是否异常中断过（P1-1）：读管道失败等于日志静默断流，必须能回报给用户
         private volatile bool pumpError = false;
@@ -827,13 +829,17 @@ namespace Rem.Engine
             // killed 必须在起线程之前置真：界面同一拍就可能去读 WasKilled，判断是不是「用户主动停的」
             killed = true;
             stopRequested = true;
-            // UI 线程单线程调用，无需加锁；只允许一个收尾线程
-            if (thStop != null) return;
-            Thread t = new Thread(StopLoop);
-            t.IsBackground = true;
-            t.Name = "re-stop";
-            thStop = t;
-            t.Start();
+            // 只允许一个收尾线程。UI 线程与关窗收尾线程可能同一拍进来，
+            // 判空与建线程必须在同一把锁里完成，否则会起出两条 StopLoop 各杀一遍、各释放一次句柄。
+            lock (stopGate)
+            {
+                if (thStop != null) return;
+                Thread t = new Thread(StopLoop);
+                t.IsBackground = true;
+                t.Name = "re-stop";
+                thStop = t;
+                t.Start();
+            }
         }
 
         private void StopLoop()
@@ -944,6 +950,24 @@ namespace Rem.Engine
                 if (thErr != null) thErr.Join(1500);
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
+
+            // P0-4 加固：停止路径的终点必须是「进程真的没了」。Kill 只代表请求送达，
+            // 少数情况会杀不动；句柄随后就要被释放，那一步一放进程就彻底脱管成孤儿。
+            // 所以这里再确认一次，仍未退出就补一枪并留痕，让人能在诊断日志里对上号。
+            try
+            {
+                if (proc != null && !proc.HasExited)
+                {
+                    if (log != null) log.Warn(">> 停止：引擎进程未在等待窗口内退出，补发一次终止");
+                    try { proc.Kill(); }
+                    catch (Exception __ex) { Note.Swallow(__ex); }
+                    try { proc.WaitForExit(1000); }
+                    catch (Exception __ex) { Note.Swallow(__ex); }
+                    if (!proc.HasExited && log != null)
+                        log.Diag("停止收尾后引擎仍在运行，句柄即将释放，需人工结束该进程", "JobRunner.StopCore");
+                }
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); }
         }
 
         /// <summary>收尾：等待退出并取退出码。UI 线程调用前应确认 HasExited。</summary>
@@ -1013,8 +1037,11 @@ namespace Rem.Engine
             // 否则由一条后台回收线程去等读取线程退干净再释放——UI 拿到控制权就返回。
             if (disposed) return;
             disposed = true;
+            // 判据用「收尾线程是否已跑完」而不是「线程是否还活着」：stopDone 一旦置真说明强杀、
+            // 等回收、Join 读线程都做完了，句柄也已经交出去；此时再看 IsAlive 会把 disposeAfterStop
+            // 挂在一个已收口的停止流程上，CloseHandles 就再没人调了（句柄泄漏）。
             Thread t = thStop;
-            if (t != null && t.IsAlive)
+            if (t != null && !stopDone)
             {
                 disposeAfterStop = true;
                 return;
@@ -1036,6 +1063,11 @@ namespace Rem.Engine
         /// <summary>后台回收：给读取线程一个收尾窗口后再释放句柄，绝不占用 UI 线程。</summary>
         private void DisposeLoop()
         {
+            // 停止收尾可能刚好还在跑（Dispose 与 RequestStop 同一拍进来）：先等它收口再碰句柄，
+            // 免得两头同时 CloseHandles、或同一份输出队列被两头抽。有上限，绝不无限等。
+            int stopDeadline = Environment.TickCount + 2000;
+            while (!stopDone && thStop != null && Environment.TickCount < stopDeadline)
+                Thread.Sleep(20);
             try
             {
                 Thread a = thOut;
