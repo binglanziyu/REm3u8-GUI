@@ -881,6 +881,7 @@ namespace Rem.Engine
         /// 兼容入口：等价于 RequestStop() + 限时 WaitStop()。
         /// 只给非 UI 线程与窗体关闭路径用；UI 线程一律改调 RequestStop()。
         /// </summary>
+        [Obsolete("3.2.1 起零调用者：停任务请用 RequestStop()（UI 线程）或 ShutdownCoordinator 的并行停止委托，不要在 UI 线程同步等 6 秒。")]
         public void Stop()
         {
             RequestStop();
@@ -971,6 +972,7 @@ namespace Rem.Engine
         }
 
         /// <summary>收尾：等待退出并取退出码。UI 线程调用前应确认 HasExited。</summary>
+        [Obsolete("3.2.1 起零调用者：非阻塞收尾请用 TryFinish(out int)，它不会在 UI 线程上等 5 秒。")]
         public int Finish()
         {
             try

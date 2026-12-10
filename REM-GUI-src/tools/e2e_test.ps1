@@ -15,10 +15,36 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$root = Split-Path -Parent $PSScriptRoot
-if (-not (Test-Path -LiteralPath (Join-Path $root 'dist'))) { $root = Split-Path -Parent $root }
-if (-not $Exe)    { $Exe    = Join-Path $root 'dist\REM-GUI.exe' }
+# 产物定位：交付物在仓库根 dist。REM-GUI-src\dist 只可能是历史残留，
+# 若让它优先命中，门禁会静默测到过期二进制（3.2.1 排查中实际踩到），故反过来优先仓库根。
+$srcRoot  = Split-Path -Parent $PSScriptRoot
+$repoRoot = Split-Path -Parent $srcRoot
+$root     = $srcRoot
+if (-not $Exe) {
+    $repoExe = Join-Path $repoRoot 'dist\REM-GUI.exe'
+    $srcExe  = Join-Path $srcRoot  'dist\REM-GUI.exe'
+    if (Test-Path -LiteralPath $repoExe) { $Exe = $repoExe } else { $Exe = $srcExe }
+}
 if (-not $OutDir) { $OutDir = Join-Path $env:TEMP 'rem_gui_e2e_out' }
+
+
+# 版本防呆：被测 exe 的 FileVersion 必须与真源 Program.Version 同源。
+# 否则门禁测的是过期产物，绿灯毫无意义。
+$progCs = Join-Path $srcRoot 'csharp\Program.cs'
+if ((Test-Path -LiteralPath $progCs) -and (Test-Path -LiteralPath $Exe)) {
+    $verMatch = [regex]::Match([System.IO.File]::ReadAllText($progCs), 'public const string Version = "([^"]+)"')
+    if ($verMatch.Success) {
+        $wantVer = $verMatch.Groups[1].Value
+        $gotVer  = (Get-Item -LiteralPath $Exe).VersionInfo.FileVersion
+        if ($gotVer -and -not $gotVer.StartsWith($wantVer)) {
+            Write-Output ("[FAIL] 被测 exe 版本 {0} 与源码版本 {1} 不一致" -f $gotVer, $wantVer)
+            Write-Output ("       {0}" -f $Exe)
+            Write-Output "       先跑 build_csharp.ps1 重新构建，不要对着过期产物验发布。"
+            exit 1
+        }
+    }
+}
+
 
 Add-Type @'
 using System;

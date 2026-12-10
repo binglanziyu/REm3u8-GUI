@@ -16,7 +16,7 @@ using Rem.Core;
 public static class Program
 {
     /// <summary>应用版本：配置文件、窗口标题、日志首行统一取这里。</summary>
-    public const string Version = "3.2.0";
+    public const string Version = "3.2.1";
 
     /// <summary>
     /// 单实例互斥体名（P1-7）。原先只有 Local\ 作用域：同一台机器上另一个登录会话
