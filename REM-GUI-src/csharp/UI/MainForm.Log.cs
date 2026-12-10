@@ -226,6 +226,7 @@ namespace Rem.UI
         private void FlushLog()
         {
             if (txtLog == null || txtLog.IsDisposed) return;
+            EnsureLogMenu();   // P2-5：首帧挂上日志区右键菜单（查看完整内容 / 复制 / 打开日志文件）
             if (logBacklog.Count == 0)
             {
                 List<LogItem> items = log.Drain();
@@ -357,6 +358,120 @@ namespace Rem.UI
                 txtLog.ScrollToCaret();
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
+        }
+
+        // ------------------------------------------------------------
+        //  P2-5：日志区右键菜单
+        //  超长行在界面上只显示「头 + 省略标注 + 尾」（见 Logger.BuildTruncatedView），
+        //  长命令被截掉的中间段、长堆栈被截掉的中间帧仍要能看：这里提供「查看这一行完整内容」，
+        //  直接从 Logger 的截断缓存 / LogItem.Full 取原文；另外补上「复制选中」和「打开日志文件」。
+        // ------------------------------------------------------------
+        private ContextMenuStrip logMenu;
+
+        private void EnsureLogMenu()
+        {
+            if (logMenu != null || txtLog == null) return;
+            ContextMenuStrip menu = new ContextMenuStrip();
+            ToolStripMenuItem miCopy = new ToolStripMenuItem("复制选中");
+            miCopy.Click += delegate { CopyLogSelection(); };
+            ToolStripMenuItem miFull = new ToolStripMenuItem("查看这一行完整内容…");
+            miFull.Click += delegate { ShowFullLogLine(); };
+            ToolStripMenuItem miFile = new ToolStripMenuItem("打开本次日志文件");
+            miFile.Click += delegate { OpenCurrentLogFile(); };
+            menu.Items.Add(miCopy);
+            menu.Items.Add(miFull);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(miFile);
+            logMenu = menu;
+            txtLog.ContextMenuStrip = menu;
+        }
+
+        private void CopyLogSelection()
+        {
+            try
+            {
+                string sel = txtLog == null ? "" : txtLog.SelectedText;
+                if (string.IsNullOrEmpty(sel))
+                {
+                    SetStatus("没有选中内容");
+                    return;
+                }
+                Clipboard.SetText(sel);
+                SetStatus("已复制 " + sel.Length + " 字符");
+            }
+            catch (Exception ex)
+            {
+                Note.Swallow("Log.Copy", ex);
+                SetStatus("复制失败");
+            }
+        }
+
+        private void OpenCurrentLogFile()
+        {
+            try
+            {
+                if (log == null || log.FilePath == null || log.FilePath.Length == 0)
+                {
+                    SetStatus("本次会话还没有日志文件");
+                    return;
+                }
+                log.OpenFile(log.FilePath);
+            }
+            catch (Exception ex)
+            {
+                Note.Swallow("Log.OpenFile", ex);
+                SetStatus("打开日志文件失败");
+            }
+        }
+
+        /// <summary>显示光标所在行的完整内容（被截断的长命令/长堆栈在这里能看到未省略的原文）。</summary>
+        private void ShowFullLogLine()
+        {
+            try
+            {
+                if (txtLog == null) return;
+                int line = txtLog.GetLineFromCharIndex(txtLog.SelectionStart);
+                string[] lines = txtLog.Lines;
+                string shown = (line >= 0 && line < lines.Length) ? lines[line] : "";
+                if (shown.Length == 0)
+                {
+                    SetStatus("这一行没有可显示的内容");
+                    return;
+                }
+                string full = Logger.FullFor(shown);
+                bool clipped = full != null;
+                if (!clipped) full = shown;   // 未截断：原样回显，避免用户以为「点了没反应」
+
+                using (Form dlg = new Form())
+                {
+                    dlg.Text = clipped
+                        ? "完整内容（原文 " + full.Length + " 字符，界面显示时已省略中间段）"
+                        : "这一行内容（未截断，共 " + full.Length + " 字符）";
+                    dlg.StartPosition = FormStartPosition.CenterParent;
+                    dlg.Size = new Size(S(640), S(440));
+                    dlg.MinimizeBox = false;
+                    dlg.ShowIcon = false;
+                    dlg.BackColor = Theme.LogBg;
+                    TextBox box = new TextBox();
+                    box.Multiline = true;
+                    box.ReadOnly = true;
+                    box.ScrollBars = ScrollBars.Both;
+                    box.WordWrap = false;
+                    box.Dock = DockStyle.Fill;
+                    box.Font = Theme.Mono(9.5F);
+                    box.BackColor = Theme.LogBg;
+                    box.ForeColor = Theme.Text;
+                    box.Text = full;
+                    box.Select(0, 0);
+                    dlg.Controls.Add(box);
+                    dlg.ShowDialog(this);
+                }
+            }
+            catch (Exception ex)
+            {
+                Note.Swallow("Log.ShowFull", ex);
+                SetStatus("查看完整内容失败");
+            }
         }
     }
 }

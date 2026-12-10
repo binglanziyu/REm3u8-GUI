@@ -25,6 +25,40 @@ namespace Rem.Services
             get { return lastError == null ? "" : lastError; }
         }
 
+        // F-5：诊断留痕出口。Http 是静态类、拿不到 Logger 实例，故仿 Note.Sink 的做法
+        // 由上层（Program.cs）注入落盘实现；未注入时退化为 Debug 通道。
+        public static Action<string> Diag;
+
+        // 同一 URL 同一原始状态码只记一次；跨 URL 累计上限 50 条，避免预检刷爆诊断日志
+        private static string headDiagKey = "";
+        private static int headDiagCount;
+
+        /// <summary>
+        /// 记录 HEAD 预检的原始状态码与归一结果。仅用于排障留痕，绝不改变返回值语义。
+        /// </summary>
+        private static void TraceHead(string url, int raw, int normalized)
+        {
+            try
+            {
+                string u = url == null ? "" : url;
+                if (u.Length > 200) u = u.Substring(0, 200) + "...";
+                string key = u + "|" + raw.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (key == headDiagKey) return;
+                headDiagKey = key;
+                if (headDiagCount >= 50) return;
+                headDiagCount++;
+                string msg = "HEAD " + u + " -> raw="
+                    + raw.ToString(System.Globalization.CultureInfo.InvariantCulture) + " normalized="
+                    + normalized.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (raw == 206) msg = msg + " (206 说明服务端支持 Range，已按 200 归一给上层)";
+                else if (raw == 200) msg = msg + " (200 说明服务端未按 Range 回 206，分段下载可能退化为整包)";
+                Action<string> d = Diag;
+                if (d != null) d(msg);
+                else System.Diagnostics.Debug.WriteLine("[http] " + msg);
+            }
+            catch (Exception __ex) { Note.Swallow("Http.TraceHead", __ex); }
+        }
+
         public static IWebProxy MakeProxy(string proxy)
         {
             if (string.IsNullOrEmpty(proxy)) return null;
@@ -52,9 +86,24 @@ namespace Rem.Services
             }
         }
 
+        /// <summary>
+        /// P2-2：全进程共享 Cookie 容器。不少站点（网盘直链、需登录的 CDN）先靠一次请求下发
+        /// 会话 Cookie，后续请求不带就被判未授权（401/403 → 被误判成链接失效）。
+        /// 旧实现每个请求各建一个 HttpWebRequest 且不设 CookieContainer，等于每个请求都换了个「新客人」；
+        /// 现在统一挂到同一个容器上，预检 HEAD 拿到的 Cookie 在后续 GET/分片请求里继续生效。
+        /// </summary>
+        private static readonly CookieContainer sharedCookies = new CookieContainer();
+
+        /// <summary>共享 Cookie 容器（只读用途：调试与单元测试观察用）。</summary>
+        public static CookieContainer Cookies
+        {
+            get { return sharedCookies; }
+        }
+
         private static HttpWebRequest Create(string url, AppConfig cfg, int timeoutMs, string extraAccept)
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.CookieContainer = sharedCookies;                  // P2-2：跨请求沿用同一份 Cookie
             req.Method = "GET";
             req.UserAgent = UA;                                  // 受限头 → 属性赋值
             bool githubApi = url.IndexOf("api.github.com", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -232,8 +281,12 @@ namespace Rem.Services
                 {
                     int code = (int)resp.StatusCode;
                     try { resp.Close(); } catch (Exception __ex) { Note.Swallow(__ex); }
-                    // 206 是对分段请求的正常回应，归一成 200 便于上层统一判断
-                    return code == 206 ? 200 : code;
+                    // F-5：206 是对分段请求的正常回应，归一成 200 便于上层统一判断；
+                    // 但归一后日志里就分不出「服务端到底支不支持 Range」，排障会被误导。
+                    // 这里只把原始状态码单独留痕，返回值语义完全不变（调用方仍按 200 判断）。
+                    int norm = code == 206 ? 200 : code;
+                    TraceHead(url, code, norm);
+                    return norm;
                 }
             }
             catch (WebException wex)

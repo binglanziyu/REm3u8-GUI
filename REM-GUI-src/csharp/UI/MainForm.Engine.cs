@@ -281,6 +281,15 @@ namespace Rem.UI
             StartUpdateCheck(false);
         }
 
+        /// <summary>P2-3：取消在途的更新检查（幂等，关窗与重新发起检查都会走这里）。</summary>
+        private void CancelUpdateCheck()
+        {
+            CancellationTokenSource cts = updCts;
+            if (cts == null) return;
+            try { cts.Cancel(); }
+            catch (Exception __ex) { Note.Swallow(__ex); }
+        }
+
         private void StartUpdateCheck(bool quiet)
         {
             if (updBusy) return;
@@ -292,9 +301,21 @@ namespace Rem.UI
             if (!quiet) SetStatus("正在检查更新…", Theme.Blue);
 
             UpdateManifest m = manifest;
-            AppConfig snapshot = cfg;
+            AppConfig snapshot = ConfigSnapshot();   // P0-2：后台只拿快照
             // P1-3：这里只读缓存过的版本，绝不在 UI 线程起进程探测
             string installed = InstalledEngineVersion();
+
+            // P2-3：每次检查换一个新的取消源，旧的先 Cancel+Dispose，避免上一轮的在途探测继续占带宽
+            CancellationTokenSource oldCts = updCts;
+            updCts = new CancellationTokenSource();
+            CancellationToken ct = updCts.Token;
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); }
+                catch (Exception __ex) { Note.Swallow(__ex); }
+                try { oldCts.Dispose(); }
+                catch (Exception __ex) { Note.Swallow(__ex); }
+            }
 
             // 其余检查逻辑原样；抽成委托是因为「版本未知」时要先补探一轮再发检查请求
             Action startCheck = delegate
@@ -304,7 +325,7 @@ namespace Rem.UI
                     UpdateResult r;
                     try
                     {
-                        r = UpdateChecker.Check(m, installed, Program.Version, snapshot, log);
+                        r = UpdateChecker.Check(m, installed, Program.Version, snapshot, log, ct);
                     }
                     catch (Exception ex)
                     {
@@ -452,6 +473,21 @@ namespace Rem.UI
         private void StartInstall()
         {
             if (installBusy || pendingUpdate == null) return;
+            // P1-6：装引擎会替换 dist 顶层的引擎目录及其同级依赖（DLL / 脚本 / ffmpeg 配置）。
+            // 有任务在跑时安装，正在被映射的 exe 删不掉、兄弟文件却能删掉，引擎会在下载中途崩，
+            // 而界面只报「下载失败」，完全看不出根因在安装。这里要求先收工再装。
+            int running = RunningCount;
+            if (running > 0)
+            {
+                log.Warn(">> 有 " + running + " 条任务在下载，暂不安装引擎：请先暂停或取消，收尾后再更新");
+                SetStatus("有任务在下载，先停任务再更新引擎", Theme.Orange);
+                MessageBox.Show(this,
+                    "当前还有 " + running + " 条任务正在下载。\n\n"
+                    + "安装新引擎会替换引擎目录里的文件，正在运行的任务会因此中途失败。\n"
+                    + "请先暂停或取消这些任务，等它们收尾后再更新引擎。",
+                    "先停任务再更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             installBusy = true;
             installDone = false;
             installOk = false;
@@ -461,7 +497,7 @@ namespace Rem.UI
             string assetUrl = pendingUpdate.AssetUrl;
             string tag = pendingUpdate.LatestTag;
             string digest = pendingUpdate.AssetDigest;
-            AppConfig snapshot = cfg;
+            AppConfig snapshot = ConfigSnapshot();   // P0-2：后台只拿快照
 
             SetStatus("正在下载引擎…", Theme.Blue);
             lblUpd.Text = "下载中 0%";

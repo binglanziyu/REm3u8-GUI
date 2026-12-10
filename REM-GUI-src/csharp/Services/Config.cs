@@ -115,6 +115,49 @@ namespace Rem.Services
             return value;
         }
 
+        /// <summary>
+        /// 配置快照（P0-2）：跨线程入口只允许拿快照，禁止后台线程裸读全局单实例。
+        /// 字段全是值类型 + 少量 string（不可变），唯一可变引用是 ExtraArgs 之类的字符串，
+        /// 所以逐字段赋值即可完成安全拷贝；将来若加入 List/字典，必须在这里显式深拷贝。
+        /// 用途：预检 / 更新检查 / 引擎安装 / 起跑参数构建 —— 起跑瞬间拍一份，
+        /// 之后用户在高級设置里改配置只影响下一次起跑，不会改写已经在跑的任务。
+        /// </summary>
+        public AppConfig Clone()
+        {
+            AppConfig c = new AppConfig();
+            c.SaveDir = SaveDir;
+            c.Threads = Threads;
+            c.Retries = Retries;
+            c.Timeout = Timeout;
+            c.SpeedMB = SpeedMB;
+            c.Proxy = Proxy;
+            c.Headers = Headers;
+            c.ExtraArgs = ExtraArgs;
+            c.HlsMethod = HlsMethod;
+            c.HlsKey = HlsKey;
+            c.HlsIv = HlsIv;
+            c.Smart = Smart;
+            c.Mux = Mux;
+            c.Concurrent = Concurrent;
+            c.Binary = Binary;
+            c.SkipMerge = SkipMerge;
+            c.SkipDownload = SkipDownload;
+            c.AppendUrlParams = AppendUrlParams;
+            c.DelAfterDone = DelAfterDone;
+            c.CheckSegments = CheckSegments;
+            c.AutoSelect = AutoSelect;
+            c.AutoPatch = AutoPatch;
+            c.PatchPercent = PatchPercent;
+            c.UseSystemProxy = UseSystemProxy;
+            c.EngineSel = EngineSel;
+            c.EngineExt = EngineExt;
+            c.LogLimit = LogLimit;
+            c.SponsorFreq = SponsorFreq;
+            c.SponsorLastUtc = SponsorLastUtc;
+            c.CfgRev = CfgRev;
+            return c;
+        }
+
         public void Clamp()
         {
             // 赞助提醒频率只认两个值，其余（含空串/被手改成别的）一律回落默认「每周一次」
@@ -154,10 +197,35 @@ namespace Rem.Services
         // 不让"配置还在"的假象留着；每次 Load 开头清空，只反映本次结果。
         public static readonly List<string> DecryptFailedFields = new List<string>();
 
+        // P2-9：DecryptFailedFields 是跨线程共享的静态 List——Load 在 UI 线程清空、
+        // Unprotect 也可能在后台线程写入。裸 List 并发 Clear + Add 会抛
+        // IndexOutOfRange（Clear 后按旧索引写的那格已经不存在）。所有读写一律过 decryptGate。
+        private static readonly object decryptGate = new object();
+
+        /// <summary>取一份「解密失败被清空」字段名快照。UI 读快照，不直接读共享 List。</summary>
+        public static string[] DecryptFailedSnapshot()
+        {
+            lock (decryptGate) { return DecryptFailedFields.ToArray(); }
+        }
+
+        private static void ClearDecryptFailed()
+        {
+            lock (decryptGate) { DecryptFailedFields.Clear(); }
+        }
+
+        private static void NoteDecryptFailed(string friendly)
+        {
+            if (string.IsNullOrEmpty(friendly)) return;
+            lock (decryptGate)
+            {
+                if (!DecryptFailedFields.Contains(friendly)) DecryptFailedFields.Add(friendly);
+            }
+        }
+
         public static AppConfig Load(string path, Logger log)
         {
             AppConfig c = new AppConfig();
-            DecryptFailedFields.Clear();
+            ClearDecryptFailed();
             try
             {
                 if (!File.Exists(path)) return c;
@@ -308,7 +376,24 @@ namespace Rem.Services
         /// <summary>原子保存：先写 .tmp 再整体替换，写到一半断电也不会留下半截配置。</summary>
         public static bool Save(string path, AppConfig c, Logger log)
         {
-            string tmp = path + ".tmp";
+            // P1-7：配置与任务队列同一套并发约束——独占锁 + 唯一 tmp 名。
+            // 旧版固定 config.json.tmp 在两个实例同时保存时会互相截断对方刚写的内容；
+            // 锁目录不存在就先建出来，否则首启动时 TryLock 必然失败会被误判成写配置失败。
+            string dir0 = Path.GetDirectoryName(path);
+            try
+            {
+                if (!string.IsNullOrEmpty(dir0) && !Directory.Exists(dir0)) Directory.CreateDirectory(dir0);
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); }
+
+            string lockPath = path + ".lock";
+            FileStream lk = Fs.TryLock(lockPath, 1200);
+            if (lk == null)
+            {
+                if (log != null) log.Diag("配置写入跳过：另一进程正持有 " + lockPath, "Config.Save");
+                return false;
+            }
+            string tmp = Fs.UniqueTmp(path);
             try
             {
                 c.Clamp();
@@ -363,8 +448,6 @@ namespace Rem.Services
                 j.Set("sponsorLastUtc", (double)c.SponsorLastUtc);
                 j.Set("cfgRev", AppConfig.CfgRevCurrent);
 
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(tmp, j.ToJson(), new UTF8Encoding(false));
                 if (!Fs.MoveAtomic(tmp, path))
                 {
@@ -379,6 +462,10 @@ namespace Rem.Services
                 Fs.TryDeleteFile(tmp);
                 if (log != null) log.Diag("配置写入失败：" + ex.Message, "Config.Save");
                 return false;
+            }
+            finally
+            {
+                Fs.Unlock(lk);
             }
         }
 
@@ -430,8 +517,7 @@ namespace Rem.Services
             {
                 if (log != null) log.Diag("解密失败 " + tag + "：" + ex.Message, "Config.Unprotect");
                 // 解密失败时该字段只能留空，但不能静默：记下被清空的字段名，由 UI 在状态栏提示（D15）
-                string friendly = FriendlyField(tag);
-                if (!DecryptFailedFields.Contains(friendly)) DecryptFailedFields.Add(friendly);
+                NoteDecryptFailed(FriendlyField(tag));
                 return "";
             }
         }

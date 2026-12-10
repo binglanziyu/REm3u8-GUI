@@ -19,7 +19,44 @@ namespace Rem.UI
 {
     public sealed partial class MainForm : Form
     {
+        /// <summary>
+        /// P1-7：第二个实例被拦下后唤到这里的入口（可能在唤醒线程上调用，必须回投 UI）。
+        /// 只做两件事：窗口恢复并置前、把中转文件里的链接取走。
+        /// </summary>
+        public void OnExternalWake()
+        {
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    try
+                    {
+                        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                        Show();
+                        Activate();
+                        BringToFront();
+                        DrainStartupDrop();
+                    }
+                    catch (Exception __ex) { Note.Swallow(__ex); }
+                }));
+            }
+            catch (Exception __ex2) { Note.Swallow(__ex2); }
+        }
+
         private void DrainStartupDrop()
+        {
+            // P2-4：与 ReportResumeTasks 共用一把扫描互斥标志——两者都会枚举保存目录并改状态栏，
+            // 启动时 OnShown 连调一次、tick 又在之后每秒轮一次，撞在一起会互相盖掉对方的提示。
+            if (Interlocked.CompareExchange(ref scanBusy, 1, 0) != 0) return;
+            try
+            {
+                DrainStartupDropCore();
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); }
+            finally { Interlocked.Exchange(ref scanBusy, 0); }
+        }
+
+        private void DrainStartupDropCore()
         {
             try
             {

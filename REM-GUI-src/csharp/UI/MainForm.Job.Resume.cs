@@ -20,6 +20,19 @@ namespace Rem.UI
     {
         private void ReportResumeTasks()
         {
+            // P2-4：与 DrainStartupDrop 共用扫描互斥标志。原来两者各自扫保存目录 + 写状态栏，
+            // 启动瞬间先报「有 N 个未完成任务」，紧接着被「已接收外部链接」盖掉，用户看不到有续传可拖。
+            if (Interlocked.CompareExchange(ref scanBusy, 1, 0) != 0) return;
+            try
+            {
+                ReportResumeTasksCore();
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); }
+            finally { Interlocked.Exchange(ref scanBusy, 0); }
+        }
+
+        private void ReportResumeTasksCore()
+        {
             try
             {
                 string dir = cfg.SaveDir;
@@ -121,9 +134,12 @@ namespace Rem.UI
         private void ProbeResumeUrlThenRun(string url, string dir, string exe, string ff, string tmp)
         {
             resumeProbing = true;
+            resumeProbeSeq++;
+            resumeProbeAt = DateTime.Now;   // P1-8 看门狗起点，OnTick 里超时强制复位
+            int mySeq = resumeProbeSeq;
             SetStatus("正在校验续传链接…", Theme.Dim);
             log.Dim(">> 续传前先校验链接是否仍然有效（HEAD 一次，不下载内容）");
-            AppConfig cfgSnap = cfg;
+            AppConfig cfgSnap = ConfigSnapshot();     // P0-2：后台只拿快照
             string headers = cfgSnap == null ? "" : cfgSnap.Headers;
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -132,16 +148,46 @@ namespace Rem.UI
                 catch (Exception __ex) { Note.Swallow(__ex); st = 0; }
                 try
                 {
-                    BeginInvoke(new Action(delegate { OnResumeProbeDone(url, dir, exe, ff, tmp, st); }));
+                    BeginInvoke(new Action(delegate { OnResumeProbeDone(url, dir, exe, ff, tmp, st, mySeq); }));
                 }
                 catch (Exception __ex2) { Note.Swallow(__ex2); }
             });
         }
 
-        /// <summary>探活结果回到 UI 线程再落地：只有这里会真正发起续传或中止。</summary>
-        private void OnResumeProbeDone(string url, string dir, string exe, string ff, string tmp, int status)
+        /// <summary>
+        /// 探活看门狗（P1-8）：超过 15 秒还没等到回调就强制复位。
+        /// 后台 HEAD 只给网络请求封了 8s 上限，回调本身（BeginInvoke、解析）没有兜底；
+        /// resumeProbing 一旦卡住，之后每次拖入 resume 都只会看到"正在校验，请稍候"，用户没有任何出口。
+        /// 复位时顺手把批次号 +1，让迟到的旧回调被丢弃。
+        /// </summary>
+        private void CheckResumeProbeTimeout()
         {
+            if (!resumeProbing) return;
+            if (resumeProbeAt == DateTime.MinValue)
+            {
+                // 兼容老路径：只置了标记、没记起点，就从这一刻开始计
+                resumeProbeAt = DateTime.Now;
+                return;
+            }
+            if ((DateTime.Now - resumeProbeAt).TotalSeconds < 15) return;
             resumeProbing = false;
+            resumeProbeAt = DateTime.MinValue;
+            resumeProbeSeq++;
+            log.Warn(">> 续传链接校验超过 15 秒仍未返回，已强制复位：可以重新拖入 resume 文件或右键继续下载");
+            SetStatus("续传校验超时，已复位", Theme.Orange);
+        }
+
+        /// <summary>探活结果回到 UI 线程再落地：只有这里会真正发起续传或中止。</summary>
+        private void OnResumeProbeDone(string url, string dir, string exe, string ff, string tmp, int status, int seq)
+        {
+            // 看门狗已经判定超时、或用户又重新发起了一轮探活：这次结果过期了，不能再改状态
+            if (seq != resumeProbeSeq)
+            {
+                log.Dim(">> 已忽略过期的续传校验结果（HTTP " + status + "）");
+                return;
+            }
+            resumeProbing = false;
+            resumeProbeAt = DateTime.MinValue;
             if (IsDisposed) return;
             if (status == 401 || status == 403)
             {

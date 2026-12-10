@@ -112,7 +112,7 @@ namespace Rem.UI
             SetStatus("预检中…", Theme.Blue);
             log.Dim(">> 预检：" + Mask.Secret(url));
 
-            AppConfig snapshot = cfg;
+            AppConfig snapshot = ConfigSnapshot();   // P0-2：后台只拿快照
             ThreadPool.QueueUserWorkItem(delegate (object st)
             {
                 PrecheckResult r;
@@ -213,11 +213,23 @@ namespace Rem.UI
         {
             try
             {
+                // P1-9：用户手动起跑视为新一轮自救——清零自动重启计数与退避时间；
+                // 自动重启进来的调用（RestartRun 置了 fgRestarting）必须保留计数，否则预算永远用不完。
+                if (fgRestarting) fgRestarting = false;
+                else { fgRestartCount = 0; fgNextRestartAt = DateTime.MinValue; }
+                fgProductWaitStart = DateTime.MinValue;
                 CheckDecryptReady();
                 string reLog = Path.Combine(AppPaths.LogDir,
                     "re_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + (jobIndex + 1) + ".log");
 
-                BuiltArgs args = ArgBuilder.Build(cfg, url, dir, txtName.Text, exe, ff, reLog, resumeTmp, "");
+                // P0-2：起跑瞬间拍一份配置快照，之后用户改设置（改线程数/限速/名字）不影响这条已在跑的任务；
+                // AppConfig.Clone() 是浅拷贝副本，后台线程拿到的是自己的实例，不再裸读全局单实例。
+                AppConfig snap = ConfigSnapshot();
+                // P0-1 根治：落盘身份（.parts 目录 / resume 文件 / 撞名判定）统一带任务 Id 后缀
+                string taskId = currentItem == null || string.IsNullOrEmpty(currentItem.Id)
+                    ? Guid.NewGuid().ToString("N") : currentItem.Id;
+                BuiltArgs args = ArgBuilder.Build(snap, url, dir, txtName.Text, exe, ff, reLog, resumeTmp, "",
+                                                  taskId, MaxParallel);
                 currentArgs = args;
                 // P1-1：resume / 上层传进来的临时目录若不归本任务所有，Build 已丢掉它并重建 .parts\<名字>。
                 // 这一步必须让用户看见，否则表现为“明明续传却从头下”，无从判断是缺陷还是设计。
@@ -258,6 +270,8 @@ namespace Rem.UI
                     return;
                 }
 
+                // P1-3：输出交给独立消费线程搬进积压，UI 只按拍渲染有界的一片
+                StartDrain(runner);
                 jobIndex++;
                 jobStart = DateTime.Now;
                 prog.Reset();
@@ -270,6 +284,7 @@ namespace Rem.UI
                 HideBanner();
                 RefreshProgressUi();
                 state = RunState.Running;
+                SyncEngineInUse();   // P1-6：本条在用的引擎版本进黑名单，安装时不回收这棵目录
                 btnStart.Enabled = false;
                 resumeReady = false;
                 SetStatus("下载中 " + args.SaveName, Theme.Accent);

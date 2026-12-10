@@ -7,6 +7,7 @@
 // =====================================================================
 using System;
 using System.IO;
+using System.Text;
 
 namespace Rem.Core
 {
@@ -53,6 +54,82 @@ namespace Rem.Core
             if (string.Equals(want, got, StringComparison.OrdinalIgnoreCase)) return true;
             // 必须是 want + 分隔符 的前缀，避免 "name2" 命中 "name" 这类同前缀误判
             return got.StartsWith(want + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 任务 Id 后缀（P0-1 根治）：把 8 位 Id 过滤成安全的目录名片段。
+        /// 只保留 0-9a-f，长度截到 8；非法或空 Id 返回空串，表示沿用旧口径（不带后缀）。
+        /// 这样即便 jobs.json 被手工改成含路径分隔符的 Id，也不会把临时目录指到别处。
+        /// </summary>
+        public static string SafeId(string taskId)
+        {
+            if (string.IsNullOrEmpty(taskId)) return "";
+            string s = taskId.Trim().ToLowerInvariant();
+            StringBuilder sb = new StringBuilder(8);
+            for (int i = 0; i < s.Length && sb.Length < 8; i++)
+            {
+                char ch = s[i];
+                bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+                if (ok) sb.Append(ch);
+            }
+            return sb.Length == 0 ? "" : sb.ToString();
+        }
+
+        /// <summary>
+        /// 带任务 Id 的分片目录名：&lt;name&gt;.&lt;id8&gt;；Id 不可用时退回 &lt;name&gt;（兼容旧数据）。
+        /// </summary>
+        public static string NameWithId(string name, string taskId)
+        {
+            if (string.IsNullOrEmpty(name)) return name;
+            string id = SafeId(taskId);
+            if (id.Length == 0) return name;
+            return name + "." + id;
+        }
+
+        /// <summary>带任务 Id 的预分配临时目录：&lt;saveDir&gt;\.parts\&lt;name&gt;.&lt;id8&gt;。</summary>
+        public static string Expected(string saveDir, string name, string taskId)
+        {
+            return Expected(saveDir, NameWithId(name, taskId));
+        }
+
+        /// <summary>
+        /// 从分片目录路径里反解出它自带的 8 位任务 Id（P0-1 根治的配套能力）。
+        /// 只认 &lt;saveDir&gt;\.parts\&lt;名字&gt;.&lt;hex8&gt; 这一种形态（其下的子目录同样认父级那一段），
+        /// 解不出来返回空串。用途：拖入旧 resume 文件时程序手上没有任务 Id，
+        /// 靠它沿用分片目录原本的身份，而不是换一个新 Id 把已有进度判成「不属于本任务」丢掉。
+        /// </summary>
+        public static string EmbeddedId(string saveDir, string name, string tmp)
+        {
+            string want = Expected(saveDir, name);
+            string got = Norm(tmp);
+            if (want.Length == 0 || got.Length == 0) return "";
+            string head = want + ".";
+            if (!got.StartsWith(head, StringComparison.OrdinalIgnoreCase)) return "";
+            string rest = got.Substring(head.Length);
+            int sep = rest.IndexOf('\\');
+            if (sep >= 0) rest = rest.Substring(0, sep);
+            if (rest.Length != 8) return "";
+            for (int i = 0; i < rest.Length; i++)
+            {
+                char ch = rest[i];
+                bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+                if (!hex) return "";
+            }
+            return rest.ToLowerInvariant();
+        }
+
+        /// <summary>
+        /// 按「名字 + 任务 Id」校验归属，并兼容旧版 resume：
+        /// 先按新口径（带 Id 后缀）判定，不成立再按旧口径（无后缀，v3.1.3 及更早）判定。
+        /// 两个口径都要求落在本任务的 .parts 之下，因此不会放宽到无关目录；
+        /// 同名并发冲突由起跑前的 OutputBusy 抢占挡住，不存在两条任务共用同一旧目录的情形。
+        /// </summary>
+        public static bool Owned(string saveDir, string name, string taskId, string tmp)
+        {
+            string withId = NameWithId(name, taskId);
+            if (Owned(saveDir, withId, tmp)) return true;
+            if (withId == name) return false;
+            return Owned(saveDir, name, tmp);
         }
     }
 }

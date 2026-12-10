@@ -217,6 +217,10 @@ namespace Rem.UI
             if (store != null) return;
             try { store = JobStore.Load(log); }
             catch (Exception ex) { Note.Swallow("Queue:Load", ex); store = new JobStore(); }
+            // P1-10：把「这条是否正被槽位占着」注入 JobStore。
+            // 之后所有裁剪（TrimToLimit，含 Save 里的隐式调用）都会跳过占用项，
+            // 不会再出现「JobItem 被裁掉、后台槽还在跑」的孤儿任务。
+            store.BusyCheck = ItemBusy;
             int w = store.QueueWidth;
             if (w < QueueMinW || w > QueueMaxW) w = QueueDefaultW;
             queueHidden = !store.QueueOpen;      // 上次收起来的话，这次启动也保持收起
@@ -307,7 +311,7 @@ namespace Rem.UI
             if (store != null)
             {
                 store.QueueWidth = queueWidth;
-                SaveJobsNow();
+                MarkJobsDirtyUrgent();
             }
         }
 
@@ -508,23 +512,54 @@ namespace Rem.UI
                 jobList.EnsureVisible(currentItem.Id);
         }
 
+        // ------------------------------------------------------------
+        //  P2-8：落盘节流统一走「脏标记 + 合并 + 无变化不写」
+        //  原来暂停 / 取消 / 失败等关键路径直接调 SaveJobsNow()，而 JobStore.Save 是
+        //  「整份 jobs.json 序列化 + 抢独占锁 + 写唯一 tmp + MoveAtomic」的重活，
+        //  取消一批任务时会连着调好几次，UI 线程被落盘掐住（杀软环境下更明显）。
+        //  现在：
+        //    · 所有状态变更路径只置脏标记 + 指定最迟几拍后落盘，本身不碰磁盘；
+        //    · OnQueueTick 每拍 FlushJobsSave()，把同一批变更合并成一次写；
+        //    · JobStore.Save 内部再做一次状态指纹比对，内容没变就整次跳过（等于「无增量不写」）；
+        //    · 真正必须当场写完的只有关窗/退出（Job.Shutdown 仍直接调 SaveJobsNow）。
+        // ------------------------------------------------------------
+        private volatile bool jobsDirty = false;
+
         private void SaveJobsDebounced()
         {
+            jobsDirty = true;
             jobsSaveTicks = 5;   // 0.5 秒后合并落盘，避免拖动 / 连续状态变化时反复写盘
         }
 
+        /// <summary>
+        /// 关键状态变更（暂停 / 取消 / 失败 / 完成 / 删除）用：置脏并要求下一拍就落盘。
+        /// 仍然是异步合并，不会在调用线程上做磁盘 IO。
+        /// </summary>
+        private void MarkJobsDirtyUrgent()
+        {
+            jobsDirty = true;
+            jobsSaveTicks = 1;
+        }
+
+        /// <summary>同步落盘：只在关窗 / 退出这类「必须当场写完」的路径调用。</summary>
         private void SaveJobsNow()
         {
+            jobsDirty = false;
+            jobsSaveTicks = 0;
             if (store == null) return;
             store.Save(log);
-            jobsSaveTicks = 0;
         }
 
         private void FlushJobsSave()
         {
-            if (jobsSaveTicks <= 0) return;
+            if (jobsSaveTicks <= 0)
+            {
+                jobsSaveTicks = 0;
+                return;
+            }
             jobsSaveTicks--;
-            if (jobsSaveTicks == 0) SaveJobsNow();
+            // 只有真的脏了才写：连续 tick 里没变化就不该反复序列化整份队列
+            if (jobsSaveTicks == 0 && jobsDirty) SaveJobsNow();
         }
 
         // ========================= 入队与调度 =========================
@@ -544,7 +579,7 @@ namespace Rem.UI
             it.State = JobState.Queued;
             it.Created = DateTime.Now;
             store.Items.Add(it);
-            store.TrimToLimit();
+            store.TrimToLimit(ItemBusy);   // P1-10：裁剪时跳过正被槽位占着的任务
 
             int pos = QueuePositionOf(it);
             log.Info(">> 已加入队列（第 " + pos + " 位）：" + it.DisplayName);
@@ -574,22 +609,27 @@ namespace Rem.UI
         /// <summary>
         /// 队列推进：按并发上限补位——前台空着就先给前台（预检 / 自动补片 / 横幅都在那条链路上），
         /// 其余名额交给后台槽并行跑；MaxParallel=1 时等价于老的串行队列。
+        /// 取项时跳过「落盘身份已被别的活任务占住」的那条，避免头部撞名把空着的槽位一起堵死（P0-1 止血）。
         /// </summary>
         private void TryAdvanceQueue()
         {
             if (store == null) return;
             if (queueHold) return;
+            // P1-2：前台正在线程池上补片，队列先别推进——补片成功会立刻在同一份参数上续跑，
+            // 这时插进下一条会跟它抢同一个临时分片目录
+            if (patchBusy) return;
             int limit = MaxParallel;
             for (int guard = 0; guard < limit + 4; guard++)
             {
                 if (RunningCount >= limit) return;
-                JobItem next = FirstQueued();
+                JobItem next = FirstQueuedRunnable();
                 if (next == null) return;
                 if (state == RunState.Idle)
                 {
                     StartItem(next);
-                    // 预检是异步的，正常起始后 state 立刻变 Precheck；万一没接住就下一拍再补，
-                    // 绝不能在同一个循环里把同一项再起一次
+                    // StartItem 只有真起来了才会把状态改成 Running / Precheck；还是 Queued 说明这条没接住
+                    //（链接为空、引擎缺失、或撞名退回队列），本拍不再往下补位，交给下一拍重试，
+                    // 否则同一个循环里会对着同一条来回起跑
                     if (next.IsQueued || next.IsRunning) return;
                 }
                 else
@@ -607,6 +647,25 @@ namespace Rem.UI
             for (int i = 0; i < today.Count; i++)
             {
                 if (today[i] != null && today[i].IsQueued) return today[i];
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 队首可起跑的项：跳过「目录+任务名」已被别的活任务占住的那条（P0-1 止血），其余照旧按今日顺序取。
+        /// 这里只做探测、不消费 ResumeWanted——真正的判定在 StartBg / StartItem 里用真实续传目录再做一次。
+        /// </summary>
+        private JobItem FirstQueuedRunnable()
+        {
+            List<JobItem> today = store.TodayList();
+            for (int i = 0; i < today.Count; i++)
+            {
+                JobItem it = today[i];
+                if (it == null || !it.IsQueued) continue;
+                string dir = it.Dir;
+                if (string.IsNullOrEmpty(dir)) dir = DefaultSaveDir();
+                if (OutputBusy(it, dir, ArgBuilder.ResolveName(dir, it.Name, it.Url, false))) continue;
+                return it;
             }
             return null;
         }
@@ -646,6 +705,16 @@ namespace Rem.UI
 
             // 右键「继续下载」置的续传标记：起跑时一次性消费掉，之后不再复用
             string resumeTmp = it.ResumeWanted ? ResumeTmpOf(it) : "";
+
+            // P0-1 止血：前台也要抢「保存目录 + 实际任务名」——前台在跑时后台槽可能还在下同名任务。
+            // 撞上就原样退回队列（ResumeWanted 都还没消费），等对方跑完下一拍再起跑。
+            string claimName = ArgBuilder.ResolveName(dir, it.Name, it.Url, resumeTmp.Length > 0);
+            if (OutputBusy(it, dir, claimName))
+            {
+                WarnOutputBusy(it, dir, claimName);
+                return;
+            }
+
             it.ResumeWanted = false;
 
             // 每次起跑都清一次自动补片状态，别把上一条任务的接续标记带过来
@@ -669,6 +738,10 @@ namespace Rem.UI
             it.Phase = 0;
             it.Dir = dir;
             currentItem = it;
+
+            // P3-5：前台任务开口入账（对账表 / 耗时账本的起点）
+            obsFgId = it.Id == null ? "" : it.Id;
+            ObsStart(obsFgId, it.DisplayName, "前台");
 
             CollectConfig();
             SaveConfig();
@@ -725,6 +798,9 @@ namespace Rem.UI
 
             if (!queueHold) TryAdvanceQueue();
 
+            // P3-5：约 30 秒对一次账——有活动任务才输出，吊死的任务会以「未闭合」出现在 diag 里
+            ObsDumpTick();
+
             jobList.SetPhase(indetPhase);
             // 只在目标任务换了才滚动一次：每拍都滚会把用户手动翻的页顶回去
             string ensureId = (it != null && it.IsRunning) ? it.Id : "";
@@ -771,7 +847,7 @@ namespace Rem.UI
             it.Finished = DateTime.Now;
             currentItem = null;
             RefreshQueue();
-            SaveJobsNow();
+            MarkJobsDirtyUrgent();
         }
 
         /// <summary>暂停时把当前项标成「暂停」，并停住队列（不自动跑下一条）</summary>
@@ -785,7 +861,7 @@ namespace Rem.UI
             it.Finished = DateTime.Now;
             queueHold = true;
             RefreshQueue();
-            SaveJobsNow();
+            MarkJobsDirtyUrgent();
         }
 
         /// <summary>「继续」时把当前项（或最后一条失败/暂停项）拉回运行态，免得队列里停在旧结论上</summary>
@@ -864,7 +940,13 @@ namespace Rem.UI
             {
                 if (it == null) return "";
                 if (string.IsNullOrEmpty(it.Dir) || string.IsNullOrEmpty(it.Name)) return "";
-                return Path.Combine(it.Dir, it.Name + ".resume.json");
+                // P0-1 根治：新口径为 <名字>.<id8>.resume.json；旧版 <名字>.resume.json
+                // 仍要能被认出（用户历史里存在），所以「哪个存在用哪个」，都不存在时返回新口径路径。
+                string withId = Path.Combine(it.Dir, TmpGuard.NameWithId(it.Name, it.Id) + ".resume.json");
+                if (File.Exists(withId)) return withId;
+                string legacy = Path.Combine(it.Dir, it.Name + ".resume.json");
+                if (File.Exists(legacy)) return legacy;
+                return withId;
             }
             catch (Exception __ex)
             {
@@ -988,7 +1070,7 @@ namespace Rem.UI
             it.Speed = "";
             it.Finished = DateTime.Now;
             RefreshQueue();
-            SaveJobsNow();
+            MarkJobsDirtyUrgent();
             RefreshDetail();
             log.Warn(">> 已取消：" + it.DisplayName);
             SetStatus("已取消：" + it.DisplayName, Theme.Orange);
@@ -1074,7 +1156,7 @@ namespace Rem.UI
                 {
                     if (store == null) return;
                     store.MaxParallel = pick;
-                    SaveJobsNow();
+                    MarkJobsDirtyUrgent();
                     log.Info(">> 同时下载数改为 " + pick + " 条");
                     SetStatus("同时下载数：" + pick + " 条", Theme.Accent);
                     TryAdvanceQueue();
@@ -1193,9 +1275,105 @@ namespace Rem.UI
             SetStatus("已退出批量删除", Theme.TextDim);
         }
 
+        /// <summary>
+        /// 批量条上的「取消」（F-1 / P3-1）：对勾选的任务逐条执行真实取消——
+        /// 后台槽停 Runner、前台走 CancelCurrent、还没起跑的只作废续传并记「已取消」。
+        /// 老实现只调用 ExitBatchMode，按钮看着能点，实际上一个进程都没停。
+        /// </summary>
         private void OnBatchCancel(object sender, EventArgs e)
         {
+            if (store == null || jobList == null)
+            {
+                ExitBatchMode();
+                return;
+            }
+            List<string> ids = jobList.CheckedIds;
+            List<JobItem> picked = new List<JobItem>();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                JobItem it = store.ById(ids[i]);
+                if (it == null) continue;
+                picked.Add(it);
+            }
+            if (picked.Count == 0)
+            {
+                SetStatus("请先勾选要取消的任务", Theme.Orange);
+                return;
+            }
+
+            int running = 0;
+            for (int i = 0; i < picked.Count; i++)
+            {
+                if (IsInBackground(picked[i]) || picked[i] == currentItem) running++;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("取消勾选的 ");
+            sb.Append(picked.Count);
+            sb.Append(" 项任务？");
+            if (running > 0)
+            {
+                sb.Append("\r\n\r\n其中 ");
+                sb.Append(running);
+                sb.Append(" 条正在下载，会立即停止引擎。");
+            }
+            sb.Append("\r\n\r\n续传信息会作废；已下的分片仍留在 .parts 目录里，需要空间可手动清理。");
+            if (MessageBox.Show(this, sb.ToString(), "批量取消", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+                return;
+
+            // 顺序有讲究：先收后台槽与排队项，最后才动前台那条。
+            // CancelCurrent 会把 state 打回 Idle 并立刻推进队列，前台先取消的话队列会当场补进一条新任务，
+            // 这里再把勾选项取消下去就容易连新起的那条一起停掉。
+            JobItem fg = currentItem;
+            bool fgHit = false;
+            for (int i = 0; i < picked.Count; i++)
+            {
+                JobItem it = picked[i];
+                if (it == null) continue;
+                if (fg != null && it == fg && (state == RunState.Running || state == RunState.Precheck))
+                {
+                    fgHit = true;   // 前台那条挪到最后单独处理
+                    continue;
+                }
+                CancelOne(it);
+            }
+            if (fgHit) CancelOne(fg);
+
+            RefreshQueue();
+            MarkJobsDirtyUrgent();
+            RefreshDetail();
             ExitBatchMode();
+            SetStatus("已取消 " + picked.Count + " 项任务", Theme.Orange);
+            TryAdvanceQueue();
+        }
+
+        /// <summary>
+        /// 批量取消里的单条取消：按「后台槽 / 前台 / 仅排队」三条不同收口路径处理，不再逐条弹确认（批量条已确认过）。
+        /// 与右键单条取消 OnJobCancel 同一口径，只是把弹窗提到批量入口。
+        /// </summary>
+        private void CancelOne(JobItem it)
+        {
+            if (it == null) return;
+            if (IsInBackground(it))
+            {
+                // 后台槽：Cancelling 标记已在 CancelBg 里置上，收尾时按「已取消」入账，不等失败判定
+                if (CancelBg(it)) log.Warn(">> 批量取消：已请求停止并行任务 " + it.DisplayName);
+                return;
+            }
+            if (it == currentItem && (state == RunState.Running || state == RunState.Precheck))
+            {
+                CancelCurrent();
+                return;
+            }
+            // 还在排队、或已经结束：没有进程要停，只作废续传并记「已取消」
+            RemoveResumeFile(ResumePathOf(it));
+            it.State = JobState.Fail;
+            it.Err = "已取消";
+            it.ErrDetail = "";
+            it.Pct = 0;
+            it.Speed = "";
+            it.Finished = DateTime.Now;
+            log.Warn(">> 批量取消：" + it.DisplayName);
         }
 
         private void OnBatchDelete(object sender, EventArgs e)
@@ -1264,10 +1442,20 @@ namespace Rem.UI
             int files = 0;
             int missing = 0;
             int failed = 0;
+            int skipped = 0;
 
             for (int i = 0; i < picked.Count; i++)
             {
                 JobItem it = picked[i];
+                // P1-10：正被槽位占着的条目不删——删掉 JobItem 之后槽位收尾时回查不到它，
+                // 引擎进程还在写盘、任务记录却已消失，只能落成一个删不干净的孤儿。
+                // 想让它在跑的时候消失，先暂停/取消，等收尾再删。
+                if (ItemBusy(it))
+                {
+                    skipped++;
+                    log.Warn(">> 任务正在下载，已跳过删除：" + it.DisplayName + "（先暂停或取消，收尾后再删）");
+                    continue;
+                }
                 string p = it.Path;
                 if (string.IsNullOrEmpty(p) || !File.Exists(p)) p = FindProduct(it);
                 if (!string.IsNullOrEmpty(p) && File.Exists(p))
@@ -1297,7 +1485,7 @@ namespace Rem.UI
                 store.Items.Remove(it);
             }
 
-            SaveJobsNow();
+            MarkJobsDirtyUrgent();
             RefreshQueue();
             UpdateBatchBar();
 
@@ -1305,6 +1493,7 @@ namespace Rem.UI
             msg.Append("已删除 " + files + " 个文件");
             if (missing > 0) msg.Append("，" + missing + " 条记录没有对应文件");
             if (failed > 0) msg.Append("，" + failed + " 个删除失败（见日志）");
+            if (skipped > 0) msg.Append("，" + skipped + " 条正在下载已跳过");
             log.Ok(">> " + msg.ToString());
             SetStatus(msg.ToString(), failed > 0 ? Theme.Orange : Theme.Green);
 

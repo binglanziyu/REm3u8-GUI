@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -37,12 +37,31 @@ namespace Rem.UI
             public string LastErr = "";
             public readonly List<string> Tail = new List<string>();
             public int PatchStage;    // 坏片补片状态机（每条槽独立）：0 未补 / 1 已续传重拉 / 2 已顶替
+            public bool PatchBusy;    // 补片正在线程池上跑（P1-2）：期间槽位继续占用，不再收尾、不再起新补片
             public bool SawFail;      // 引擎吐过失败信号（exit=0 也会出现，只看退出码会误判成功）
             public bool AuthFailed;   // 链接鉴权失效：补片救不了链接，直接跳过状态机
+            public string Exe = "";   // 本条槽使用的引擎 exe（P1-6：安装时不许回收这棵目录）
+
+            // ---- P1-9：收尾判定所需的槽位状态 ----
+            public bool CodeReady;    // 退出码已领到（TryFinish 只能领一次，重入收尾必须靠缓存）
+            public int Code;          // 缓存的退出码
+            public DateTime ProductWaitStart = DateTime.MinValue;  // 产物等待窗口起点
+            public int RestartCount;  // 已自动重启次数（次数预算）
+            public DateTime NextRestartAt = DateTime.MinValue;     // 退避到期时间
+            public bool WarnedPump;   // 输出中断告警只打一次（收尾会因等待窗口重入）
         }
 
         private readonly List<BgSlot> bgSlots = new List<BgSlot>();
         private int bgSeq = 0;
+
+        // P1-9：收尾窗口与自动重启的三条闸门。
+        // 早前 FinishBg 一看到产物为空就判失败并立刻补片重启，而引擎把混流输出交给 ffmpeg 后
+        // 可能比进程退出晚几百毫秒到数秒才写完文件，于是"成品明明生成了却被判失败、还重下一遍"。
+        private const int BgProductWaitMs = 4000;      // 退出码 0 但产物未现时的等待窗口
+        private const int BgMaxAutoRestart = 3;        // 单槽自动重启次数上限（防重启风暴）
+        private const int BgRestartBackoffMs = 1500;   // 重启退避基数，按已重启次数线性递增
+        // P0-1 止血：撞名提示的节流水位（同一个「目录+名字」只提示一次，tick 每拍都会重试推进队列）
+        private string lastBusyKey = "";
         // 详情面板在没选中任务时显示"最近一次任务的命令行"
         private string lastCmdText = "";
 
@@ -52,7 +71,11 @@ namespace Rem.UI
             get { return store == null ? 1 : Math.Max(1, Math.Min(4, store.MaxParallel)); }
         }
 
-        /// <summary>当前在跑的条数：后台槽 + 前台那一条（预检期也算占位，否则会重复起跑）</summary>
+        /// <summary>
+        /// 当前占着并发名额的条数：后台槽 + 前台那一条。
+        /// 前台按「state 是 Running/Precheck」或「currentItem 还标着 Running」计一次——
+        /// 收尾到 state 复位之间有个短窗口，这期间不占名额就会被同一拍再起跑一条（P3-6 注释对齐实现）。
+        /// </summary>
         private int RunningCount
         {
             get
@@ -78,6 +101,90 @@ namespace Rem.UI
         private bool IsInBackground(JobItem it)
         {
             return SlotOf(it) != null;
+        }
+
+        /// <summary>
+        /// 任务是否正被某个槽占着（P1-10）：JobStore 裁剪/删除前问这一句，
+        /// 避免「槽还活着、JobItem 已被移出列表」的孤儿任务（收尾时回查不到，状态永远停在 Running）。
+        /// </summary>
+        private bool ItemBusy(JobItem it)
+        {
+            if (it == null) return false;
+            if (it.IsActive) return true;
+            if (SlotOf(it) != null) return true;
+            if (currentItem == it && (state == RunState.Running || state == RunState.Precheck)) return true;
+            return it.IsRunning;
+        }
+
+        /// <summary>
+        /// 全局并发预算（P0-5）：把「并行条数 × 单任务线程数 ≤ 64」这条约束落到实际下发值。
+        /// 槽位数取本进程真实并行度（MaxParallel），单任务线程数由 ArgBuilder.EffectiveThreads 收敛，
+        /// 所有起跑路径（前台 / 并行槽 / 补片续跑 / 参数预览）都走同一个函数，不会再各算各的。
+        /// </summary>
+        private int ThreadBudget(int slots)
+        {
+            AppConfig snap = cfg;
+            return ArgBuilder.EffectiveThreads(snap, slots < 1 ? 1 : slots);
+        }
+
+        /// <summary>
+        /// 把「此刻正在使用的引擎版本」同步给 EngineManager（P1-6）。
+        /// UI 线程算好整表一次替换，后台安装线程只做只读判定；安装新版本回收旧版本时，
+        /// 在跑任务用的那棵目录会被跳过，避免运行中的引擎中途丢掉 DLL/脚本依赖。
+        /// </summary>
+        private void SyncEngineInUse()
+        {
+            List<string> cur = new List<string>();
+            if (state == RunState.Running && lastExe != null && lastExe.Length > 0) cur.Add(lastExe);
+            for (int i = 0; i < bgSlots.Count; i++)
+            {
+                BgSlot s = bgSlots[i];
+                if (s != null && s.Exe != null && s.Exe.Length > 0) cur.Add(s.Exe);
+            }
+            EngineManager.SetInUse(cur);
+        }
+
+        /// <summary>落盘身份的归一化键：保存目录 + 实际任务名（大小写不敏感，Windows 语义）。</summary>
+        private static string OutputKey(string dir, string name)
+        {
+            string d = string.IsNullOrEmpty(dir) ? "" : dir.TrimEnd('\\', '/').ToLowerInvariant();
+            string n = string.IsNullOrEmpty(name) ? "" : name.Trim().ToLowerInvariant();
+            return d + "|" + n;
+        }
+
+        /// <summary>
+        /// 这条任务的落盘身份是否已被本进程内另一条正在下载的任务占住（P0-1 止血）。
+        /// .parts\&lt;名字&gt; / 产物 / &lt;名字&gt;.resume.json 全都只按任务名派生，同名两条并行会互相覆盖分片、
+        /// 互相顶替补片、互相删掉续传文件。这里只判「本进程内的活任务」（后台槽 + 前台那条）：
+        /// 磁盘上已存在的同名产物由 ArgBuilder.UniqueName 负责改名，不在这里拦，
+        /// 否则残片目录还留着的老任务会被永久卡在队列里出不去。
+        /// </summary>
+        private bool OutputBusy(JobItem self, string dir, string name)
+        {
+            string key = OutputKey(dir, name);
+            for (int i = 0; i < bgSlots.Count; i++)
+            {
+                BgSlot s = bgSlots[i];
+                if (s == null || s.Item == self || s.Args == null) continue;
+                if (OutputKey(s.Args.SaveDir, s.Args.SaveName) == key) return true;
+            }
+            JobItem cur = currentItem;
+            if (cur != null && cur != self && (state == RunState.Running || state == RunState.Precheck))
+            {
+                if (OutputKey(cur.Dir, cur.Name) == key) return true;
+            }
+            return false;
+        }
+
+        /// <summary>撞名只提示一次：队列每拍都会重试推进，不节流会把日志和状态栏刷屏。</summary>
+        private void WarnOutputBusy(JobItem it, string dir, string name)
+        {
+            string key = OutputKey(dir, name);
+            if (key == lastBusyKey) return;
+            lastBusyKey = key;
+            log.Warn(">> 并行冲突：" + dir + " 下已有同名任务在下载（" + name + "），"
+                + (it == null ? "这条" : it.DisplayName) + " 先留在队列，等它跑完再起跑");
+            SetStatus("同名任务正在下载，这条留在队列", Theme.Orange);
         }
 
         /// <summary>把一条队列项放进后台槽起跑。resumeTmp 非空表示接着残片下。</summary>
@@ -110,15 +217,33 @@ namespace Rem.UI
                 return false;
             }
 
+            // P0-1 止血：起跑前先抢「保存目录 + 实际任务名」这个落盘身份。
+            // 名字用 ArgBuilder.ResolveName 预解析（与下面的 Build 同一口径），一旦被别的活任务占着就不起跑：
+            // 直接回队列等下一拍，绝不让两条同名任务同时写同一个 .parts 目录。
+            // 本批只做这层止血，落盘路径里加任务 ID 后缀（彻底消除同名）留到阶段 2。
+            string claimName = ArgBuilder.ResolveName(dir, it.Name, it.Url, !string.IsNullOrEmpty(resumeTmp));
+            if (OutputBusy(it, dir, claimName))
+            {
+                WarnOutputBusy(it, dir, claimName);
+                return false;
+            }
+
             bgSeq++;
             string reLog = Path.Combine(AppPaths.LogDir,
                 "re_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_bg" + bgSeq + ".log");
+
+            // P0-2：并行槽同样只拿起跑瞬间的配置快照，之后用户改设置不影响这条已在跑的任务
+            AppConfig snap = ConfigSnapshot();
+            // P0-1 根治：落盘身份带上任务 Id（.parts\名字.id8），同名任务被放行也不会互相覆盖残片
+            string taskId = it.Id == null ? "" : it.Id;
+            // P0-5：并行条数按本轮真实并行度算，总连接数受全局预算约束
+            int slots = MaxParallel;
 
             BuiltArgs args;
             JobRunner r = new JobRunner();
             try
             {
-                args = ArgBuilder.Build(cfg, it.Url, dir, it.Name, exe, ff, reLog, resumeTmp, "");
+                args = ArgBuilder.Build(snap, it.Url, dir, it.Name, exe, ff, reLog, resumeTmp, "", taskId, slots);
                 if (args.TmpRejected.Length > 0)
                     log.Dim(">> 并行任务临时目录不属于本任务，已从头下载：" + args.TmpRejected);
                 if (!r.Start(exe, args, dir, null))
@@ -143,7 +268,11 @@ namespace Rem.UI
             s.Start = DateTime.Now;
             s.ResumeFile = WriteResume(args, resumeTmp);
             s.LogPath = reLog;
+            s.Exe = exe;
             bgSlots.Add(s);
+            // P3-5：并行任务开口入账（槽位序号即账本泳道）
+            ObsStart(it.Id, args.SaveName, "并行#" + s.Seq);
+            SyncEngineInUse();   // P1-6：这条槽用到的引擎版本立即进黑名单
 
             it.State = JobState.Running;
             it.Name = args.SaveName;
@@ -182,7 +311,9 @@ namespace Rem.UI
                 }
                 try
                 {
-                    List<LineItem> lines = r.Drain();
+                    // P1-3：每拍每个后台槽最多收 300 行（早前是整个队列一次收完），
+                    // 两个并行任务同时刷进度时，一拍里的行数就不再无上界，界面不会被拖死
+                    List<LineItem> lines = r.DrainBatch(300);
                     if (lines != null && lines.Count > 0)
                     {
                         for (int k = 0; k < lines.Count; k++)
@@ -203,11 +334,18 @@ namespace Rem.UI
                         s.Item.Speed = s.Prog.Speed;
                         changed = true;
                     }
-                    int code;
                     if (!r.HasExited) continue;
-                    if (!r.TryFinish(out code)) continue;
-                    // 返回 false = 坏片补片已把这槽重新起跑，槽位继续占用，等下一拍再收行
-                    if (!FinishBg(s, code)) continue;
+                    // P1-9：退出码只领一次并缓存在槽位上。产物等待窗口 / 重启退避期间 FinishBg 会
+                    // 返回 false 让槽位继续占用，下一拍重入时 TryFinish 已经领不到了，必须用缓存值。
+                    if (!s.CodeReady)
+                    {
+                        int got;
+                        if (!r.TryFinish(out got)) continue;
+                        s.Code = got;
+                        s.CodeReady = true;
+                    }
+                    // 返回 false = 坏片补片已把这槽重新起跑，或产物等待窗口/重启退避未到，槽位继续占用
+                    if (!FinishBg(s, s.Code)) continue;
                 }
                 catch (Exception ex)
                 {
@@ -226,6 +364,7 @@ namespace Rem.UI
             }
             if (changed)
             {
+                SyncEngineInUse();   // P1-6：槽位走了，它用的引擎版本才能从黑名单里退出
                 RefreshQueue();
                 SaveJobsDebounced();
                 RefreshDetail();
@@ -259,6 +398,17 @@ namespace Rem.UI
         {
             JobItem it = s.Item;
             if (it == null || store == null) return true;
+            // P1-2：补片还在线程池上跑，这一拍不收尾——返回 false 让槽位继续占用，
+            // 补片回调（FinishPatchBg）成功会重启引擎、失败会解除忙标记，下一拍再走常规失败分支
+            if (s.PatchBusy) return false;
+            // P1-1：并行槽的管道读取中断也要交代一句，否则这条任务的日志缺行没人知道。
+            // P1-9：收尾可能因为产物等待窗口重入多次，这条告警只在领到退出码那一拍打一次。
+            if (!s.WarnedPump)
+            {
+                s.WarnedPump = true;
+                if (s.Runner != null && s.Runner.PumpError)
+                    log.Warn(">> 并行任务 #" + s.Seq + " 引擎输出读取曾中断，日志可能不完整（详见内部异常记录）");
+            }
 
             TimeSpan el = DateTime.Now - s.Start;
             if (el.TotalSeconds < 0) el = TimeSpan.Zero;
@@ -266,9 +416,27 @@ namespace Rem.UI
             string product = FindProduct(it);
             // 只解析不下载（SkipDownload）时本来就不该有产物，不能按"未生成产物"判失败
             bool skipDownload = cfg != null && cfg.SkipDownload;
+
+            // P1-9：退出码为 0、没被杀、没取消，但混流产物还没落盘——给一个等待窗口再下结论。
+            // 引擎（含 ffmpeg 混流）落盘常常比进程退出晚几百毫秒到数秒，早前这里立即判"未生成产物"，
+            // 紧接着自动补片重启，把已经成功的结果又重下一遍，还可能是连着重启好几轮。
+            if (!killed && !s.Cancelling && code == 0 && !skipDownload && product.Length == 0)
+            {
+                if (s.ProductWaitStart == DateTime.MinValue) s.ProductWaitStart = DateTime.Now;
+                double waited = (DateTime.Now - s.ProductWaitStart).TotalMilliseconds;
+                if (waited < BgProductWaitMs)
+                {
+                    // 窗口内不收尾也不判失败：槽位继续占用，下一拍再扫一眼产物
+                    return false;
+                }
+                product = FindProduct(it);   // 窗口结束后再扫一次，作为最终结论
+            }
+
             bool noProduct = !killed && !skipDownload && product.Length == 0;
-            // 失败判定与前台同口径：退出码非 0 / 引擎失败信号（坏片、合并混流失败）/ 该有产物却没有
-            bool jobFailed = !killed && !s.Cancelling && (code != 0 || s.SawFail || noProduct);
+            // P1-9：成败以退出码为主。退出码 0 且没被打断时，只有"该有产物却没有"才算失败；
+            // 引擎日志里的失败字样（SawFail）只用于解释失败原因，不再单独否决一个 exit=0 的成品——
+            // 混流阶段偶发的一行 fail 曾让已经生成好的成品被判失败并触发重下。
+            bool jobFailed = !killed && !s.Cancelling && (code != 0 || noProduct);
             bool ok = !killed && !s.Cancelling && code == 0 && !jobFailed
                       && (product.Length > 0 || skipDownload);
 
@@ -313,8 +481,20 @@ namespace Rem.UI
             }
             else
             {
-                string why = code != 0 ? ("退出码 " + code)
-                    : (noProduct ? "未生成产物文件" : "引擎报错（坏片或合并失败）");
+                string why;
+                if (code != 0) why = "退出码 " + code;
+                else if (noProduct) why = s.SawFail ? "未生成产物文件（引擎报坏片或合并失败）" : "未生成产物文件";
+                else why = "引擎报错（坏片或合并失败）";
+
+                // P1-9：自动重启退避窗口未到，先别急着重启——把槽位占着等下一拍再试，
+                // 避免"引擎一起来就挂、挂了立刻再起"的紧密循环把 CPU 和源站都拖死
+                if (s.RestartCount > 0 && DateTime.Now < s.NextRestartAt)
+                    return false;
+
+                // P1-9：重启预算用尽时把原因写进失败详情，用户才知道不是程序不肯再试
+                if (s.RestartCount >= BgMaxAutoRestart)
+                    why = why + "（已自动重启 " + s.RestartCount + " 次仍未成功，不再自动重试）";
+
                 // 先补片再判死：补片是"重来一次"，能救回来就不该让用户右键「继续下载」自己动手
                 if (TryPatchBg(s, why))
                 {
@@ -329,10 +509,25 @@ namespace Rem.UI
                 SetStatus("并行失败：" + why, Theme.Red);
             }
 
+            // P3-5：收口入账——并行任务的耗时账本、退出码、丢行、重启次数一次写全
+            if (it != null)
+            {
+                string laneRes = ok ? "完成"
+                    : (s.Cancelling ? "已取消" : ((killed && s.Stopping) ? "已暂停" : "失败"));
+                long laneDrop = 0;
+                if (s.Runner != null)
+                {
+                    try { laneDrop = s.Runner.DroppedLines; }
+                    catch (Exception __dx) { Note.Swallow(__dx); }
+                }
+                ObsEnd(it.Id, laneRes, code, laneDrop, el,
+                    ok ? "" : (it.Err == null ? "" : it.Err));
+            }
+
             if (s.Runner != null) { try { s.Runner.Dispose(); } catch (Exception __ex) { Note.Swallow(__ex); } s.Runner = null; }
             s.Item = it;
             RefreshQueue();
-            SaveJobsNow();
+            MarkJobsDirtyUrgent();
             RefreshDetail();
             return true;
         }
@@ -347,6 +542,14 @@ namespace Rem.UI
         {
             if (cfg == null || !cfg.AutoPatch) return false;
             if (s.PatchStage >= 2) return false;
+
+            // P1-9：自动重启次数预算。补片只在"引擎已经挂了"之后触发，预算不封顶时
+            // 一条源站已失效的链接会被无限重启——越失败越费资源，还刷满日志。
+            if (s.RestartCount >= BgMaxAutoRestart)
+            {
+                log.Warn(">> 并行补片 #" + s.Seq + " 跳过：已自动重启 " + s.RestartCount + " 次，达到上限，停止自动重试");
+                return false;
+            }
 
             // 鉴权/网络失效不是残片：补片只会拿同一条过期链接再撞一次 403，
             // 白等一轮重试后报同样的错，还容易被误读成源站坏片
@@ -376,29 +579,10 @@ namespace Rem.UI
             s.SawFail = false;
             log.Warn(">> 并行补片 2/2 #" + s.Seq + "：重新下载后仍有缺失，改用前后相邻分片顶替");
 
-            PatchReport pr;
-            try
-            {
-                pr = SegmentPatcher.Patch(tmp, true, log, cfg.PatchPercent);
-            }
-            catch (Exception ex)
-            {
-                log.Err(">> 并行补片异常 #" + s.Seq + "：" + ex.Message);
-                return false;
-            }
-            if (pr == null || pr.Patched == 0)
-            {
-                log.Warn(">> 并行补片 #" + s.Seq + " 结果：" + (pr == null ? "无" : pr.Summary) + "，无法继续");
-                return false;
-            }
-            // 口径：未下载是干净空位（顶替补齐还能续传换回真片），残片才是真坏料，残片率超限才放弃
-            if (pr.Bad > 0 || pr.Absent > 0)
-            {
-                log.Dim(">> 并行补片口径 #" + s.Seq + "：未下载 " + pr.Absent + " 片（无文件，直接顶替）、已落盘残损 "
-                        + pr.Bad + " 片（按 AES 长度/Tail 对齐判坏，超残片率上限才放弃）");
-            }
-            log.Ok(">> 并行补片 #" + s.Seq + " 结果：" + pr.Summary + "，分片已补齐，继续合并");
-            return RestartBg(s);
+            // P1-2：逐片判坏/顶替是秒级磁盘活儿，下沉到线程池，结论由 FinishPatchBg 回投收尾。
+            // 这里返回 true 表示"槽位继续占用"，与同步实现的契约一致。
+            StartPatchBg(s, tmp, cfg.PatchPercent);
+            return true;
         }
 
         /// <summary>
@@ -435,7 +619,11 @@ namespace Rem.UI
             JobRunner r = new JobRunner();
             try
             {
-                args = ArgBuilder.Build(cfg, it.Url, dir, it.Name, exe, ff, reLog, tmp, "");
+                // 补片沿用本条槽自己的任务 Id 与配置快照：tmp 校验口径必须与首次起跑完全一致，
+                // 否则 =带 Id 的分片目录会被判成"不属于本任务"而白丢续传进度
+                AppConfig snap = ConfigSnapshot();
+                args = ArgBuilder.Build(snap, it.Url, dir, it.Name, exe, ff, reLog, tmp, "",
+                                        it.Id == null ? "" : it.Id, MaxParallel);
                 // P1-1 同口径：临时目录不归本任务时 Build 会丢掉它并重建，必须让用户看见原因
                 if (args.TmpRejected.Length > 0)
                     log.Warn(">> 并行补片 #" + s.Seq + "：临时目录不属于本任务，已从头下载 " + args.TmpRejected);
@@ -457,12 +645,24 @@ namespace Rem.UI
             s.Args = args;
             s.LogPath = reLog;
             s.Start = DateTime.Now;
+            s.Exe = exe;
             s.ResumeFile = WriteResume(args, tmp);
             s.LastErr = "";
             s.Tail.Clear();
             s.Stopping = false;
             s.Cancelling = false;
             s.Prog.Reset();
+
+            // P1-9：重启计数 + 退避。第 N 次重启要等 N×BgRestartBackoffMs，
+            // 同时清掉上一轮的退出码缓存与产物等待窗口，新进程按全新一轮收尾。
+            s.RestartCount++;
+            ObsRestart(it.Id, "并行补片续跑（第 " + s.RestartCount + " 次）");
+            s.NextRestartAt = DateTime.Now.AddMilliseconds(BgRestartBackoffMs * s.RestartCount);
+            s.CodeReady = false;
+            s.Code = 0;
+            s.ProductWaitStart = DateTime.MinValue;
+            s.WarnedPump = false;
+            s.SawFail = false;
 
             it.State = JobState.Running;
             it.Name = args.SaveName;
@@ -510,7 +710,9 @@ namespace Rem.UI
             BgSlot s = SlotOf(it);
             if (s == null) return false;
             s.Stopping = true;
-            try { if (s.Runner != null) s.Runner.Stop(); }
+            // P0-4：UI 线程只发停止信号，Kill/WaitForExit/Join 全在后台 stop 线程里做；
+            // 早前这里是同步 Stop()，混流阶段点暂停会把整个界面卡住 5 秒以上
+            try { if (s.Runner != null) s.Runner.RequestStop(); }
             catch (Exception ex) { log.Err(">> 暂停失败：" + ex.Message); }
             log.Dim(">> 正在暂停并行任务 #" + s.Seq + "：" + (it == null ? "" : it.DisplayName));
             return true;
@@ -522,7 +724,8 @@ namespace Rem.UI
             BgSlot s = SlotOf(it);
             if (s == null) return false;
             s.Cancelling = true;
-            try { if (s.Runner != null) s.Runner.Stop(); }
+            // P0-4：同 PauseBg，取消同样只发信号，收尾交给后台 stop 线程
+            try { if (s.Runner != null) s.Runner.RequestStop(); }
             catch (Exception ex) { log.Err(">> 取消失败：" + ex.Message); }
             return true;
         }

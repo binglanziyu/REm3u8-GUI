@@ -1,4 +1,4 @@
-// =====================================================================
+﻿// =====================================================================
 //  Core\Enc.cs — 文本编码修复（乱码 mojibake 还原）唯一入口
 //  引擎、子进程、外部文本的编码并不统一：同一个程序在不同机器/不同版本上
 //  可能按 UTF-8 也可能按系统 ANSI(OEM 936) 输出；一旦用错代码页解码，
@@ -54,18 +54,19 @@ namespace Rem.Core
                     {
                         int cp = 0;
                         try { cp = System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage; }
-                        catch (Exception) { cp = 0; }
+                        catch (Exception __ex) { Note.Swallow("Enc.OemCodePage", __ex); cp = 0; }
                         if (cp <= 0) cp = 936;
                         try { oem = Encoding.GetEncoding(cp); }
-                        catch (Exception)
+                        catch (Exception __ex)
                         {
                             // 代码页不可用（精简系统 / .NET Core 无 936 提供程序）：退回默认编码，
                             // 并记住失败，避免每行日志都白抛一次异常
+                            Note.Swallow("Enc.OemEncoding", __ex);
                             oemBroken = true;
-                            try { oem = Encoding.Default; } catch (Exception) { oem = new UTF8Encoding(false, false); }
+                            try { oem = Encoding.Default; } catch (Exception __ex2) { Note.Swallow("Enc.OemDefault", __ex2); oem = new UTF8Encoding(false, false); }
                         }
                     }
-                    if (oem == null) { try { oem = Encoding.Default; } catch (Exception) { oem = new UTF8Encoding(false, false); } }
+                    if (oem == null) { try { oem = Encoding.Default; } catch (Exception __ex) { Note.Swallow("Enc.OemNull", __ex); oem = new UTF8Encoding(false, false); } }
                     return oem;
                 }
             }
@@ -97,10 +98,23 @@ namespace Rem.Core
             }
         }
 
+        /// <summary>
+        /// 编码试探失败的留痕节流：严格 UTF-8 解到非法字节必然抛异常，
+        /// 「候选假设不成立」是这条路径的常态，逐个 Note.Swallow 会把日志刷爆。
+        /// 首条必留痕、之后每 500 次留一条——既不再是「无痕 catch」，也不制造日志风暴。
+        /// </summary>
+        private static int probeNoteCount;
+
+        private static bool ProbeNote(string tag)
+        {
+            int n = System.Threading.Interlocked.Increment(ref probeNoteCount);
+            return n == 1 || (n % 500) == 0;
+        }
+
         private static Encoding SafeGet(int cp, Encoding fallback)
         {
             try { return Encoding.GetEncoding(cp); }
-            catch (Exception) { return fallback; }
+            catch (Exception __ex) { Note.Swallow("Enc.SafeGet", __ex); return fallback; }
         }
 
         /// <summary>
@@ -121,17 +135,17 @@ namespace Rem.Core
                 len -= 3;
                 if (len <= 0) return "";
                 try { return Repair(Esc(Utf8Strict, buf, off, len)); }
-                catch (Exception) { /* BOM 后仍非法：落到下面的自动判定 */ }
+                catch (Exception __ex) { Note.Swallow("Enc.BomDecode", __ex); }
             }
 
             string s = null;
             try { s = Esc(Utf8Strict, buf, off, len); }
-            catch (Exception) { s = null; }
+            catch (Exception __ex) { Note.Swallow("Enc.Utf8Line", __ex); s = null; }
             if (s == null)
             {
                 // 不是合法 UTF-8 → 按系统 ANSI 解；解出来若仍是 mojibake，Repair 会再兜一次
                 try { s = Esc(Oem, buf, off, len); }
-                catch (Exception) { s = Esc(Latin1, buf, off, len); }
+                catch (Exception __ex) { Note.Swallow("Enc.AnsiLine", __ex); s = Esc(Latin1, buf, off, len); }
             }
             return Repair(s);
         }
@@ -180,7 +194,7 @@ namespace Rem.Core
                     cand[3] = TryAnsi(W1252, cur);
                     cand[4] = TryAnsi(Latin1, cur);
                 }
-                catch (Exception) { break; }
+                catch (Exception __ex) { Note.Swallow("Enc.RepairCand", __ex); break; }
                 for (int i = 0; i < cand.Length; i++)
                 {
                     string c = cand[i];
@@ -249,10 +263,10 @@ namespace Rem.Core
         {
             byte[] b;
             try { b = src.GetBytes(s); }
-            catch (Exception) { return null; }
+            catch (Exception __ex) { if (ProbeNote("Enc.TryUtf8Bytes")) Note.Swallow("Enc.TryUtf8Bytes", __ex); return null; }
             if (b == null || b.Length == 0) return null;
             try { return Utf8Strict.GetString(b); }
-            catch (Exception) { return null; }
+            catch (Exception __ex) { if (ProbeNote("Enc.TryUtf8Dec")) Note.Swallow("Enc.TryUtf8Dec", __ex); return null; }
         }
 
         /// <summary>把字符串按 src 拆成字节，再按系统 ANSI 解码（覆盖「GBK 字节被按西欧代码页解」）。</summary>
@@ -260,10 +274,10 @@ namespace Rem.Core
         {
             byte[] b;
             try { b = src.GetBytes(s); }
-            catch (Exception) { return null; }
+            catch (Exception __ex) { if (ProbeNote("Enc.TryAnsiBytes")) Note.Swallow("Enc.TryAnsiBytes", __ex); return null; }
             if (b == null || b.Length == 0) return null;
             try { return Oem.GetString(b); }
-            catch (Exception) { return null; }
+            catch (Exception __ex) { if (ProbeNote("Enc.TryAnsiDec")) Note.Swallow("Enc.TryAnsiDec", __ex); return null; }
         }
 
         /// <summary>

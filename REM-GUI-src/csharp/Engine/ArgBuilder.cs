@@ -23,10 +23,36 @@ namespace Rem.Engine
 
         /// <summary>被拒绝的续传临时目录（非空表示 resume 里的 tmp 未被采用，已按新任务重建）。</summary>
         public string TmpRejected = "";
+
+        /// <summary>本次落盘使用的任务 Id 后缀（P0-1 根治）：分片目录 = .parts\&lt;名字&gt;.&lt;id8&gt;。</summary>
+        public string TaskId = "";
+
+        /// <summary>实际下发的 --thread-count（P0-5 联合预算收敛后的值）。</summary>
+        public int ThreadsUsed = 0;
     }
 
     public static class ArgBuilder
     {
+        /// <summary>
+        /// 全局并发预算（P0-5）：所有在跑任务「单任务连接数」之和不得超过该值。
+        /// 引擎默认 16 线程，2 条并行就是 32 条连接；4 条并行 × 16 就是 64 条，
+        /// 再叠加预检/更新检查的 HTTP，多数家用网络和站点限流都会被打爆（表现为整片 503/超时）。
+        /// 这里只做上限收敛，不改变单任务体验：1 条并行时仍然是用户配置的线程数。
+        /// </summary>
+        public const int TotalConnBudget = 64;
+
+        /// <summary>按并行条数收敛后的单任务线程数：min(cfg.Threads, TotalConnBudget / 并行条数)。</summary>
+        public static int EffectiveThreads(AppConfig cfg, int parallelSlots)
+        {
+            int threads = cfg == null ? 1 : cfg.Threads;
+            if (threads < 1) threads = 1;
+            if (threads > 128) threads = 128;
+            int slots = parallelSlots < 1 ? 1 : parallelSlots;
+            int cap = TotalConnBudget / slots;
+            if (cap < 1) cap = 1;
+            if (threads > cap) threads = cap;
+            return threads;
+        }
         private static readonly string[] MediaExt = new string[]
         {
             ".mp4", ".mkv", ".ts", ".flv", ".m4a", ".mp3", ".aac", ".m4v",
@@ -37,10 +63,24 @@ namespace Rem.Engine
                                       string engineExe, string ffmpegExe, string logFile,
                                       string resumeTmp, string selectVideo)
         {
+            return Build(cfg, url, saveDir, rawName, engineExe, ffmpegExe, logFile, resumeTmp, selectVideo, "", 1);
+        }
+
+        /// <summary>
+        /// 构建引擎参数。taskId 用于落盘身份（.parts\名字.id8），parallelSlots 用于
+        /// 全局并发预算收敛（P0-5：总连接数 = 并行条数 × 线程数 ≤ TotalConnBudget）。
+        /// 两者都由调用方在起跑瞬间确定并随 BuiltArgs 固化，后续配置改动不影响已起跑的任务。
+        /// </summary>
+        public static BuiltArgs Build(AppConfig cfg, string url, string saveDir, string rawName,
+                                      string engineExe, string ffmpegExe, string logFile,
+                                      string resumeTmp, string selectVideo,
+                                      string taskId, int parallelSlots)
+        {
             BuiltArgs b = new BuiltArgs();
             b.Url = url;
             b.SaveDir = saveDir;
             b.LogFile = logFile;
+            b.TaskId = taskId == null ? "" : taskId;
 
             bool resume = !string.IsNullOrEmpty(resumeTmp);
 
@@ -49,20 +89,31 @@ namespace Rem.Engine
             string name = ResolveName(saveDir, rawName, url, resume);
             b.SaveName = name;
 
+            // P0-1 根治的兼容支路：拖入旧 resume 时上层还没有任务 Id（或换了新 Id），
+            // 此时沿用它分片目录里原本的 8 位 Id，避免把已有进度判成「不属于本任务」白丢。
+            if (resume && !TmpGuard.Owned(saveDir, name, b.TaskId, resumeTmp))
+            {
+                string emb = TmpGuard.EmbeddedId(saveDir, name, resumeTmp);
+                if (emb.Length > 0) b.TaskId = emb;
+            }
+
             // 续传时 resumeTmp 已经是「...\.parts\<名字>」的最终值（续传文件里写的就是它），
             // 这里再拼一次文件名会变成「...\.parts\名\名」，引擎永远命中不了原分片，
             // 表现为「续传静默退化成全量重下 + .parts 下每次再叠一层同名目录」（D1）
             // P1-1：resume 里的 tmp 来自纯文本文件，任何人改它都能让本程序把 --tmp-dir
             // 指到任意目录、并在成功后对其做整树删除。只有落在本任务专属的 .parts\<名字>
             // 之下才采信，否则忽略并重建（同时记进 TmpRejected 让上层提示）。
-            if (resume && TmpGuard.Owned(saveDir, name, resumeTmp))
+            // P0-1 根治：分片目录带任务 Id 后缀（.parts\名字.id8），同名任务即便都被放行
+            // 也不会互相覆盖残片；Id 不可用时退回旧口径 .parts\名字（兼容旧 resume）。
+            if (resume && TmpGuard.Owned(saveDir, name, b.TaskId, resumeTmp))
             {
                 b.TmpDir = resumeTmp;
             }
             else
             {
                 if (resume) b.TmpRejected = resumeTmp;
-                b.TmpDir = Path.Combine(saveDir, ".parts", name);
+                b.TmpDir = TmpGuard.Expected(saveDir, name, b.TaskId);
+                if (b.TmpDir.Length == 0) b.TmpDir = Path.Combine(saveDir, ".parts", TmpGuard.NameWithId(name, b.TaskId));
             }
 
             List<string> a = b.Args;
@@ -71,7 +122,9 @@ namespace Rem.Engine
             a.Add("--save-name"); a.Add(name);
             a.Add("--tmp-dir"); a.Add(b.TmpDir);
 
-            a.Add("--thread-count"); a.Add(cfg.Threads.ToString());
+            // P0-5：这里统一收敛，所有起跑路径（前台 / 并行槽 / 补片续跑 / 参数预览）都过同一处算法
+            b.ThreadsUsed = EffectiveThreads(cfg, parallelSlots);
+            a.Add("--thread-count"); a.Add(b.ThreadsUsed.ToString());
             a.Add("--download-retry-count"); a.Add(cfg.Retries.ToString());
             a.Add("--http-request-timeout"); a.Add(cfg.Timeout.ToString());
 
@@ -253,6 +306,16 @@ namespace Rem.Engine
             if (string.IsNullOrEmpty(tmp)) return false;
             string name = ResolveName(saveDir, rawName, url, true);
             return TmpGuard.Owned(saveDir, name, tmp);
+        }
+
+        /// <summary>
+        /// 同上，但按「名字 + 任务 Id」判定（P0-1 根治），并兼容旧版 resume 的 .parts\名字 口径。
+        /// </summary>
+        public static bool OwnedResumeTmp(string saveDir, string rawName, string url, string taskId, string tmp)
+        {
+            if (string.IsNullOrEmpty(tmp)) return false;
+            string name = ResolveName(saveDir, rawName, url, true);
+            return TmpGuard.Owned(saveDir, name, taskId, tmp);
         }
 
         /// <summary>同名去重：目标目录已存在同名媒体文件则追加 _2/_3…，规避 RE 的 .copy 链。</summary>

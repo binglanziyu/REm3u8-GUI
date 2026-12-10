@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text;
 using Rem.Core;
@@ -181,7 +181,7 @@ namespace Rem.UI
                 queueHold = false;
                 try { if (btnStart != null) btnStart.Enabled = true; } catch (Exception __ex) { Note.Swallow(__ex); }
                 RefreshQueue();
-                SaveJobsNow();
+                MarkJobsDirtyUrgent();
                 RefreshDetail();
                 log.Warn(">> 已取消（预检阶段）：" + (it == null ? "" : it.DisplayName));
                 SetStatus("已取消", Theme.Orange);
@@ -192,7 +192,9 @@ namespace Rem.UI
             cancelRequested = true;
             try
             {
-                if (runner != null) runner.Stop();
+                // P0-4：只发停止信号即返回，引擎与它的子进程由后台 stop 线程收；
+                // 界面立刻显示「正在取消…」，不必再等 WaitForExit(5000)
+                if (runner != null) runner.RequestStop();
             }
             catch (Exception ex)
             {

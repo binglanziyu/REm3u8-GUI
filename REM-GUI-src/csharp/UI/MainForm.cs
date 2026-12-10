@@ -24,6 +24,18 @@ namespace Rem.UI
         // ---------- 服务 ----------
         private readonly Logger log = new Logger();
         private AppConfig cfg = new AppConfig();
+
+        /// <summary>
+        /// 取当前配置的独立快照（P0-2）。任何要交给后台线程 / 要跨越一次任务生命周期的配置，
+        /// 都必须先在这里拍一份：早前各处直接把 cfg 本体递给后台，用户中途在高级设置里改
+        /// 线程数/代理/静音等，会同时改写在跑任务的判断依据（表现为同一任务前后参数不一致、
+        /// 甚至中途换掉请求头）。快照之后，改配置只影响下一次起跑。
+        /// </summary>
+        private AppConfig ConfigSnapshot()
+        {
+            if (cfg == null) return new AppConfig();
+            return cfg.Clone();
+        }
         private UpdateManifest manifest;
         /// <summary>主程序自身的发布页地址（检查到新版本时才有值，空串表示无可点地址）。</summary>
         private string appReleaseUrl = "";
@@ -112,6 +124,8 @@ namespace Rem.UI
         private volatile bool updDone = false;
         private UpdateResult updResult = null;
         private UpdateResult pendingUpdate = null;
+        // P2-3：更新检查的取消源。关窗或重新发起检查时 Cancel，让并发探测尽早收手
+        private CancellationTokenSource updCts = null;
 
         private volatile bool engineProbeBusy = false;
         private volatile bool engineProbeDone = false;
@@ -223,6 +237,10 @@ namespace Rem.UI
             ReportResumeTasks();
             DrainStartupDrop();
 
+            // P1-7：第二个实例抢锁失败时会 Set 唤醒来宾事件，这里挂上回调——
+            // 收到就自己跳到前台并把中转链接取走，用户不再看到「点了没反应」。
+            Program.WakeSink = new Action(OnExternalWake);
+
             txtUrl.Focus();
             tick.Start();
             deferredUpdate = true;
@@ -233,9 +251,11 @@ namespace Rem.UI
             catch (Exception __ex) { Note.Swallow(__ex); }
 
             // 解密失败的加密字段在 Load 时只能被清空，但不能静默（D15）：明确列出字段名并提示重填
-            if (ConfigStore.DecryptFailedFields.Count > 0)
+            // P2-9：走快照读取，避免与后台线程的 Load（Clear/Add）并发访问同一个 List
+            string[] decryptFailed = ConfigStore.DecryptFailedSnapshot();
+            if (decryptFailed.Length > 0)
             {
-                string fields = string.Join("、", ConfigStore.DecryptFailedFields.ToArray());
+                string fields = string.Join("、", decryptFailed);
                 log.Warn(">> 部分加密配置无法解密，已清空：" + fields);
                 SetStatus("部分加密配置无法解密（" + fields + "），已清空，请重新填写", Theme.Orange);
             }
@@ -425,6 +445,9 @@ namespace Rem.UI
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            // P2-3：无论走哪个分支，关窗都先掐掉在途的更新检查，别让镜像探测线程拖着进程退出
+            CancelUpdateCheck();
+
             if (runner != null)
             {
                 DialogResult r = MessageBox.Show(this,
@@ -435,7 +458,17 @@ namespace Rem.UI
                     e.Cancel = true;
                     return;
                 }
-                try { runner.Stop(); } catch (Exception __ex) { Note.Swallow(__ex); }
+                // P0-4：关窗不再同步等引擎退干净（早前 Stop() 里 Kill + WaitForExit 5s + Join 3s 全压在 UI 线程上，
+                // 关窗白屏数秒）。这里只发停止信号，剩下的交给收尾线程；引擎挂在 Job 对象上，
+                // 本进程一退系统会连带结束它，不会留下孤儿进程。
+                try
+                {
+                    StopDrain(300);          // 先把日志消费线程收掉，别让它在窗体销毁后还往控件上回投
+                    runner.RequestStop();
+                    runner.Dispose();        // 非阻塞：有停止线程在跑就由它释放，否则后台回收线程收
+                    runner = null;
+                }
+                catch (Exception __ex) { Note.Swallow(__ex); }
             }
             else if (state == RunState.Precheck || installBusy)
             {

@@ -34,6 +34,82 @@ namespace Rem.Services
         private static readonly Regex RxVer = new Regex("v?([0-9]+(?:\\.[0-9]+){1,3}(?:-[A-Za-z0-9.]+)?)", RegexOptions.Compiled);
         private static readonly Dictionary<string, string> cache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+        // ==== P1-6：使用中的引擎版本黑名单 ====
+        // 安装新版本时会回收旧版本目录；如果某个旧版本正被在跑的任务使用，
+        // 删掉目录会连带拿掉它的 DLL/脚本依赖（exe 本体被映像占用删不掉，但兄弟文件能删），
+        // 表现为下载到一半莫名崩溃，且错误完全对不上"我在装引擎"这个动作。
+        // UI 在起跑/收尾时维护这份清单，安装线程只读快照（写入前先做快照再交给后台）。
+        private static readonly List<string> inUseDirs = new List<string>();
+        private static readonly object inUseGate = new object();
+
+        /// <summary>
+        /// 整体刷新「正在使用」的引擎目录/版本（P0-2 同源：由 UI 线程按当前在跑任务算好后整表替换，
+        /// 后台安装线程只做只读判定，双方不共享可变集合）。
+        /// </summary>
+        public static void SetInUse(List<string> dirsOrExes)
+        {
+            List<string> next = new List<string>();
+            if (dirsOrExes != null)
+            {
+                for (int i = 0; i < dirsOrExes.Count; i++)
+                {
+                    string d = NormDir(dirsOrExes[i]);
+                    if (d.Length == 0) continue;
+                    bool dup = false;
+                    for (int k = 0; k < next.Count; k++)
+                        if (string.Equals(next[k], d, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                    if (!dup) next.Add(d);
+                }
+            }
+            lock (inUseGate)
+            {
+                inUseDirs.Clear();
+                for (int i = 0; i < next.Count; i++) inUseDirs.Add(next[i]);
+            }
+        }
+
+        /// <summary>清空登记（关窗 / 全部任务收尾后）。</summary>
+        public static void ClearInUse()
+        {
+            lock (inUseGate) { inUseDirs.Clear(); }
+        }
+
+        /// <summary>
+        /// 目录是否正在被使用：等于登记目录，或包含登记目录（删除父目录同样会波及）。
+        /// 只读登记清单，不碰文件系统，可在安装线程上安全调用。
+        /// </summary>
+        public static bool IsInUse(string dir)
+        {
+            string d = NormDir(dir);
+            if (d.Length == 0) return false;
+            lock (inUseGate)
+            {
+                for (int i = 0; i < inUseDirs.Count; i++)
+                {
+                    string u = inUseDirs[i];
+                    if (string.Equals(u, d, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (u.StartsWith(d + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            return false;
+        }
+
+        private static string NormDir(string dirOrExe)
+        {
+            if (string.IsNullOrEmpty(dirOrExe)) return "";
+            try
+            {
+                string s = dirOrExe.Trim();
+                // 传进来的是 exe 路径就取所在目录；目录一律绝对化并去掉尾部分隔符
+                if (File.Exists(s) || s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    s = Path.GetDirectoryName(Path.GetFullPath(s));
+                if (string.IsNullOrEmpty(s)) return "";
+                s = Path.GetFullPath(s).TrimEnd('\\', '/');
+                return s;
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); return ""; }
+        }
+
         public static string Cached(string exePath)
         {
             lock (cache)
@@ -332,10 +408,17 @@ namespace Rem.Services
                 Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
                 Array.Reverse(dirs);   // 新 → 旧
                 int kept = 0;
+                int busy = 0;
                 for (int i = 0; i < dirs.Length; i++)
                 {
                     string full = Path.GetFullPath(dirs[i]);
                     if (string.Equals(full, keep, StringComparison.OrdinalIgnoreCase)) continue;
+                    // P1-6：正在被任务使用的版本不进回收队列，也不占"历史版本"名额
+                    if (IsInUse(full))
+                    {
+                        busy++;
+                        continue;
+                    }
                     kept++;
                     if (kept > 1)
                     {
@@ -343,6 +426,8 @@ namespace Rem.Services
                         if (!Directory.Exists(dirs[i])) n++;
                     }
                 }
+                if (busy > 0 && log != null)
+                    log.Dim(">> 有 " + busy + " 个旧引擎版本正被任务使用，本次未回收");
                 if (n > 0 && log != null) log.Dim(">> 已回收 " + n + " 个旧引擎版本目录");
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
@@ -358,6 +443,8 @@ namespace Rem.Services
                 string root = Path.GetFullPath(AppPaths.EngineDir);
                 string full = Path.GetFullPath(dir);
                 if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return false;
+                // P1-6：正在被任务使用的版本不许删（否则运行中的引擎会中途丢依赖）
+                if (IsInUse(full)) return false;
                 Directory.Delete(full, true);
                 return !Directory.Exists(full);
             }

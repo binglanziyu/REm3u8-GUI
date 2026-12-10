@@ -34,6 +34,14 @@ namespace Rem.UI
         private bool authHintShown;
         // 续传前的链接探活正在进行：防止用户连拖两个 resume 文件撞出两次探测
         private bool resumeProbing;
+        // P2-4：启动期目录扫描的互斥标志（ReportResumeTasks / DrainStartupDrop 共用，0 空闲 1 占用）
+        private int scanBusy;
+        // 探活的看门狗起点（P1-8）：后台 HEAD 只是给网络请求封了个 8s 上限，
+        // 万一回调没能回到 UI 线程，resumeProbing 会一直为 true，之后所有 resume 拖入都被"请稍候"弹回去。
+        // 这里记个起点，OnTick 里超时强制复位
+        private DateTime resumeProbeAt = DateTime.MinValue;
+        // 探活的批次号：看门狗复位或新一轮探活都会 +1，迟到的旧回调据此丢弃，避免它改掉新探活的状态
+        private int resumeProbeSeq;
         private string lastUrl = "";
         private string lastDir = "";
         private string lastExe = "";
@@ -74,7 +82,9 @@ namespace Rem.UI
             if (runner == null) return;
             log.Warn(">> 正在暂停…");
             SetStatus("暂停中…", Theme.Orange);
-            runner.Stop();
+            // P0-4：只发信号，界面这一拍立刻回到消息循环（「暂停中…」能正常画出来）；
+            // 早前同步 Stop() 会把界面连同这条状态一起冻住，直到 WaitForExit(5000) 超时
+            runner.RequestStop();
         }
 
         /// <summary>「继续」：用保留的续传文件接着下；文件不在了就按上次参数重新起任务。</summary>
@@ -96,12 +106,68 @@ namespace Rem.UI
         }
 
 
-        // 收尾阶段机的拍数上限（OnTick 一拍 100ms）：等进程退出最多 3 秒、等读取线程最多 1 秒。
+        // 收尾阶段机的拍数基准（OnTick 一拍 100ms）：等进程退出基准 3 秒、等读取线程基准 1 秒。
         // 到点就如实往下走并提示，绝不在 UI 线程上 wait/join 到底（3.5）
         private const int DoneExitWaitTicks = 30;
         private const int DoneDrainWaitTicks = 10;
         private int doneExitTicks = 0;
         private int doneDrainTicks = 0;
+
+        // P1-9：前台收尾的产物等待窗口与自动重启退避状态（与并行槽同一口径，常量复用 Bg* 那组）
+        private DateTime fgProductWaitStart = DateTime.MinValue;
+        private int fgRestartCount = 0;
+        private DateTime fgNextRestartAt = DateTime.MinValue;
+        private bool fgRestarting = false;
+
+        // P3-4：上面的死拍数只适合小任务。混流/后处理与大日志任务，引擎退出与管道读完本身就要更久，
+        // 一律 3 秒 + 1 秒会把"还在刷最后几行"的收尾硬截断（截断后失败原因就丢了）；
+        // 反过来纯小任务不该白等。这里按任务规模与日志体量放大窗口，并给硬上限，绝不无限等。
+        private const int DoneExitWaitMaxTicks = 90;    // 上限 9 秒
+        private const int DoneDrainWaitMaxTicks = 60;   // 上限 6 秒
+
+        /// <summary>本轮日志文件已写出的字节数（取不到就当 0，不因为量不到而卡住收尾）。</summary>
+        private long LogWrittenBytes()
+        {
+            try
+            {
+                if (log == null) return 0;
+                string p = log.FilePath;
+                if (string.IsNullOrEmpty(p) || !File.Exists(p)) return 0;
+                return new FileInfo(p).Length;
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); return 0; }
+        }
+
+        /// <summary>P3-4：等进程退出的拍数——后处理任务与大体量日志各加一档，封顶 9 秒。</summary>
+        private int ExitWaitTicksNow()
+        {
+            int ticks = DoneExitWaitTicks;
+            try
+            {
+                if (currentItem != null && currentItem.Post) ticks += DoneExitWaitTicks;
+                long bytes = LogWrittenBytes();
+                if (bytes > 4L * 1024 * 1024) ticks += DoneExitWaitTicks;
+                else if (bytes > 1024L * 1024) ticks += DoneExitWaitTicks / 2;
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); }
+            return ticks > DoneExitWaitMaxTicks ? DoneExitWaitMaxTicks : ticks;
+        }
+
+        /// <summary>P3-4：等读取线程退出的拍数——日志越大、丢行越多说明积压越重，窗口相应放宽，封顶 6 秒。</summary>
+        private int DrainWaitTicksNow()
+        {
+            int ticks = DoneDrainWaitTicks;
+            try
+            {
+                long bytes = LogWrittenBytes();
+                if (bytes > 4L * 1024 * 1024) ticks += DoneDrainWaitTicks * 3;
+                else if (bytes > 1024L * 1024) ticks += DoneDrainWaitTicks;
+                JobRunner rr = runner;
+                if (rr != null && rr.DroppedLines > 1000) ticks += DoneDrainWaitTicks;
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); }
+            return ticks > DoneDrainWaitMaxTicks ? DoneDrainWaitMaxTicks : ticks;
+        }
 
 
         // =================================================================

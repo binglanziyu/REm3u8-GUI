@@ -36,8 +36,19 @@ namespace Rem.Engine
         public DateTime LastFrameAt = DateTime.MinValue;
         // 单帧分片数上限：超过这个量级的「数字/数字」几乎必然是 URL 或路径片段，不是分片计数
         private const int MaxSegments = 65535;
-        // 带同帧 % 的正式面板放宽上限：上万分片的超长 HLS 确实存在；裸计数那条路仍守 65535
+        // 带同帧 % 的正式面板放宽上限：上万分片的超长 HLS 确实存在
         private const int MaxSegmentsFramed = 2000000;
+        // F-4：裸计数路径的护栏原来是死值 MaxSegments，超长剧集（>65535 片）在这条路上
+        // 会被整帧判否（Total 永远 0），进度条只剩 0 和完成两档。改为「默认 65535、
+        // 按已观测到的真实总片数自适应放宽到 MaxSegmentsFramed」：
+        //   · 带 % 的正式面板 / 「N Segments」流信息行给出更大总数 → 立刻放宽；
+        //   · 裸计数路径自己出现更大总数 → 要连续两帧给出同一个值才认（URL 里的
+        //     时间戳、目录号每行都不同，不会连续两帧撞成同一个数）。
+        private int segCeil = MaxSegments;
+        // 上一帧「超出护栏」的候选总片数，用于连续两帧一致性判定
+        private int segLooseProbe;
+        // 当前实际生效的护栏（外部只读，供诊断/单测核对）
+        public int SegCeil { get { return segCeil; } }
         // 已进入合并/混流阶段：此时引擎只刷百分比，纯 % 帧可以自由推进
         public bool PostPhase;
 
@@ -74,6 +85,19 @@ namespace Rem.Engine
             Done = 0; Total = 0; Pct = -1; Speed = ""; Size = ""; Eta = "";
             LastFrameAt = DateTime.MinValue;
             PostPhase = false;
+            // F-4：护栏与探针按任务重置，避免上一条超长任务把上限带进下一条普通任务
+            segCeil = MaxSegments;
+            segLooseProbe = 0;
+        }
+
+        /// <summary>
+        /// 抬高裸计数路径的分片护栏：只有已经由「带 % 的正式面板」或「N Segments 流信息行」
+        /// 证实过更大的真实总片数，才把上限放到那个量级（硬顶 MaxSegmentsFramed）。
+        /// </summary>
+        private void WidenSegCeil(int all)
+        {
+            if (all <= segCeil) return;
+            segCeil = all > MaxSegmentsFramed ? MaxSegmentsFramed : all;
         }
 
         /// <summary>从一行输出里抽取进度；返回 true 表示这行是进度帧（不再进日志）。</summary>
@@ -95,6 +119,8 @@ namespace Rem.Engine
                         Total = segAll;
                         Done = 0;
                         Pct = 0;
+                        // F-4：流信息行已经证实了真实总片数，裸计数路径的护栏同步放宽
+                        WidenSegCeil(segAll);
                     }
                 }
             }
@@ -115,7 +141,7 @@ namespace Rem.Engine
                 int.TryParse(f.Groups[2].Value, out all);
                 double.TryParse(f.Groups[3].Value, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out pct);
-                if (all > 0 && all <= MaxSegmentsFramed) Apply(done, all);
+                if (all > 0 && all <= MaxSegmentsFramed) { WidenSegCeil(all); Apply(done, all); }
                 else ApplyPct(pct);
                 // 速率/ETA 只从「这一帧之后」的残余片段里取：长行前半段的速度早已过时，
                 // 全行匹配会把开头的 0.00Bps 一直贴在界面上
@@ -145,14 +171,27 @@ namespace Rem.Engine
                     bool okAll = int.TryParse(mc.Groups[2].Value, out all);
                     // 三条同时成立才算分片计数：都能解析、已完成不超过总数、总数在合理量级。
                     // 少任何一条，"202612061038/64649"、"1/2 补片" 这类数字串都会冒充进度
-                    if (okDone && okAll && done <= all && all > 0 && all <= MaxSegments)
+                    if (okDone && okAll && done <= all && all > 0 && all <= MaxSegmentsFramed)
                     {
-                        Apply(done, all);
-                        TakeSpeed(tail, tail);
-                        TakeEta(tail);
-                        TakeSize(tail);
-                        speedText = Speed;
-                        return true;
+                        // F-4：护栏按已观测值自适应。超出当前 segCeil 时先不判否，
+                        // 而要「连续两帧给出同一个总片数」才认 —— URL 里的时间戳/目录号
+                        // 每行都在变，撞不出两帧一致；真实分片总数则恒定。
+                        bool accept = all <= segCeil;
+                        if (!accept)
+                        {
+                            if (segLooseProbe == all) { WidenSegCeil(all); accept = true; }
+                            else segLooseProbe = all;
+                        }
+                        if (accept)
+                        {
+                            segLooseProbe = 0;
+                            Apply(done, all);
+                            TakeSpeed(tail, tail);
+                            TakeEta(tail);
+                            TakeSize(tail);
+                            speedText = Speed;
+                            return true;
+                        }
                     }
                 }
             }
@@ -323,6 +362,37 @@ namespace Rem.Engine
         private volatile bool killed = false;
         // 本次任务累计被丢弃的日志行数（D10）：只在队列爆掉时累加，供任务结束时如实汇报
         private int droppedLines = 0;
+        // P2-6/P3-5：超长无换行行被按边界拆分的次数，计入诊断（正常任务应为 0 或个位数，
+        // 突然变多说明引擎在吐无换行的巨行，是进度解析失准的前兆）
+        private int longLineSplits = 0;
+
+        /// <summary>本次任务中「超长无换行行」被按边界拆分的次数（P3-5 可观测项）。</summary>
+        public int LongLineSplits
+        {
+            // 两个输出泵线程都可能递增，用 Interlocked 读取，避免读到撕裂值
+            get { return Interlocked.CompareExchange(ref longLineSplits, 0, 0); }
+        }
+
+        // 输出队列的硬上限与队首保留行数（P1-1）：
+        // 正常下载峰值也就几百行，2 万行足够覆盖一次突发；队首那 400 行是命令行/版本/参数，
+        // 是复盘的第一手材料，无论队列怎么降级都不许丢。
+        private const int QueueMax = 20000;
+        private const int QueueKeepHead = 400;
+
+        // ===== 停止路径拆分（P0-4）=====
+        // 早前 Stop() 把 Kill / WaitForExit(5000) / Join(1500)*2 全压在 UI 线程上：
+        // 混流阶段点「暂停」界面会僵住 5 秒以上，用户以为程序死了。
+        // 现在 RequestStop() 只在 UI 线程发信号，真正的等待与回收交给后台 stop 线程（StopCore），
+        // UI 一拍都不阻塞，收尾进度由 StopCompleted 回报。
+        private volatile bool stopRequested = false;
+        private volatile bool stopDone = false;
+        private volatile bool disposeAfterStop = false;
+        // Dispose 幂等标记：UI 与收尾路径都可能调过来，释放动作只做一次
+        private volatile bool disposed = false;
+        private Thread thStop;
+
+        // 输出泵线程是否异常中断过（P1-1）：读管道失败等于日志静默断流，必须能回报给用户
+        private volatile bool pumpError = false;
 
         /// <summary>本次任务累计丢弃的行数（队列上限 20000 行时丢弃最旧部分）。</summary>
         public int DroppedLines
@@ -393,6 +463,11 @@ namespace Rem.Engine
 
             Pid = proc.Id;
             StartedUtc = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            // P3-2/P3-5：进程启动关键路径留痕（PID + 工作目录），与账本的「任务开口」行可对上
+            if (log != null)
+                log.Diag("引擎进程已启动 pid=" + Pid
+                    + " exe=" + (exe == null ? "" : Path.GetFileName(exe))
+                    + " 工作目录=" + (workDir == null ? "" : workDir), "JobRunner.Start");
 
             // 立刻关掉 stdin：GUI 没有任何交互输入通道，引擎若要选轨/确认会直接读到 EOF 报错退出，
             // 而不是无限期等待（D3）
@@ -447,6 +522,21 @@ namespace Rem.Engine
             {
                 // 泵线程的任何未处理异常都会终止整个进程（net48 默认策略），必须兜底留痕（D4）
                 Note.Swallow(__ex);
+                // P1-1：早前这里只有 Note.Swallow —— 读管道一旦失败，界面上表现为
+                // 「进度还在动、日志却再也不出字」，而磁盘上也没有任何痕迹。
+                // 现在置标记 + 往队列里补一行红字 + 落诊断日志，让断流这件事一定能被看见。
+                pumpError = true;
+                try
+                {
+                    Enqueue("[读取引擎输出失败] " + (isErr ? "stderr" : "stdout") + " 读取线程已退出："
+                        + __ex.GetType().Name + "：" + __ex.Message + "（本次任务的日志可能不完整）", true);
+                }
+                catch (Exception ex2) { Note.Swallow("JobRunner.Pump.Enqueue", ex2); }
+                if (log != null)
+                {
+                    log.Diag("泵线程异常(" + (isErr ? "stderr" : "stdout") + ")：" + __ex.Message + "\r\n" + __ex.StackTrace,
+                        "JobRunner.Pump");
+                }
             }
         }
 
@@ -491,10 +581,29 @@ namespace Rem.Engine
                 // 不能让它把缓冲区涨到爆内存
                 if (len > 65536)
                 {
-                    // 切点必须落在 UTF-8 字符边界上：直接腰斩会把中文字符劈成两半，
-                    // DecodeLine 的「整行是否合法 UTF-8」判定就会把这整行错判成 GBK 变乱码
-                    int cut = len;
-                    while (cut > 0 && (line[cut - 1] & 0xC0) == 0x80) cut--;
+                    // P2-6：切点优先落在语义边界（ASCII 空白 / 制表符 / 逗号 / 竖线）之后，
+                    // 尽量让被切开的超长无换行行仍保住完整字段；找不到边界再退回 UTF-8 字符边界。
+                    // 原来只按 UTF-8 边界硬切，一个进度行会被劈成两段无法解析的半帧。
+                    int got = len;
+                    int cut = 0;
+                    int floor = len - 4096;
+                    if (floor < 256) floor = 256;
+                    for (int i = len - 1; i >= floor; i--)
+                    {
+                        byte bb = line[i];
+                        if (bb == 0x20 || bb == 0x09 || bb == 0x2C || bb == 0x7C)
+                        {
+                            cut = i + 1;
+                            break;
+                        }
+                    }
+                    if (cut <= 0)
+                    {
+                        // 没有语义边界：切点必须落在 UTF-8 字符边界上，直接腰斩会把中文字符劈成两半，
+                        // DecodeLine 的「整行是否合法 UTF-8」判定就会把这整行错判成 GBK 变乱码
+                        cut = len;
+                        while (cut > 0 && (line[cut - 1] & 0xC0) == 0x80) cut--;
+                    }
                     if (cut <= 0)
                     {
                         Push(Enc.DecodeLine(line, 0, len), isErr);
@@ -506,6 +615,16 @@ namespace Rem.Engine
                         int rest = len - cut;
                         Buffer.BlockCopy(line, cut, line, 0, rest);
                         len = rest;
+                    }
+                    // P3-5 可观测：超长行拆分次数进诊断日志（不逐次记，避免刷屏）
+                    int splits = Interlocked.Increment(ref longLineSplits);
+                    if (splits == 1 || splits % 200 == 0)
+                    {
+                        // Logger.Diag 是实例方法，这里读字段快照后判空（实例可能已被 Dispose）
+                        Logger lg = log;
+                        if (lg != null)
+                            lg.Diag("引擎输出超长无换行行，已按边界拆分 " + splits
+                                + " 次（最近一次：缓冲 " + got + " 字节，切点 " + cut + "）", "JobRunner.Pump");
                     }
                 }
             }
@@ -532,21 +651,78 @@ namespace Rem.Engine
             line = line.TrimEnd();
             if (line.Length == 0) return;
 
-            // Spectre 重定向后进度帧之间没有换行，会粘成几十 KB 的单行：只留行尾窗口。
-            // 否则 86KB 巨串要过一遍行内断行正则、再进队列、最后灌进文本框，三重浪费
-            if (line.Length > 16384) line = line.Substring(line.Length - 8192);
+            // P2-6：原先这里把超长行直接截成「最后 8192 字符」，前半段内容被整段扔掉——
+            // 进度帧一旦跨过截断点就只剩半截，后面的解析与界面显示都会丢帧。
+            // 现在超长行改为按语义边界拆成多段（一条内容都不丢），再逐段走下面的断行正则与入队。
+            if (line.Length > MaxLineChunk)
+            {
+                PushChunked(line, isErr);
+                return;
+            }
 
             try
             {
                 if (RxInlineStamp.IsMatch(line))
                 {
                     string[] segs = RxInlineStamp.Split(line);
-                    for (int i = 0; i < segs.Length; i++) Enqueue(segs[i], isErr);
+                    for (int i = 0; i < segs.Length; i++)
+                    {
+                        if (segs[i].Length > MaxLineChunk) PushChunked(segs[i], isErr);
+                        else Enqueue(segs[i], isErr);
+                    }
                     return;
                 }
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
             Enqueue(line, isErr);
+        }
+
+        // P2-6：超长无换行行的拆分参数。MaxLineChunk 是单段字符上限，
+        // 段尾回落窗口 ChunkBreakWindow 用来在「字符数上限」之前找最近的语义边界。
+        private const int MaxLineChunk = 8000;
+        private const int ChunkBreakWindow = 512;
+        private static readonly char[] ChunkBreakChars =
+            new char[] { ' ', '\t', ',', ';', '|', '}', ']', ')', '/', '"' };
+
+        /// <summary>
+        /// 把超长行拆成若干段入日志：段尾优先落在空白 / 逗号 / 括号等语义边界之后，
+        /// 这样时间戳、进度数字、URL 片段不会被从中间劈开（劈开会让后续解析拿不到完整字段）。
+        /// </summary>
+        private void PushChunked(string line, bool isErr)
+        {
+            int total = line == null ? 0 : line.Length;
+            if (total == 0) return;
+            int pos = 0;
+            int chunks = 0;
+            while (pos < total)
+            {
+                int take = total - pos;
+                if (take > MaxLineChunk) take = MaxLineChunk;
+                int end = pos + take;
+                if (end < total)
+                {
+                    int floor = end - ChunkBreakWindow;
+                    if (floor < pos + 64) floor = pos + 64;
+                    for (int i = end - 1; i >= floor; i--)
+                    {
+                        if (Array.IndexOf(ChunkBreakChars, line[i]) >= 0)
+                        {
+                            take = i + 1 - pos;
+                            break;
+                        }
+                    }
+                }
+                Enqueue(line.Substring(pos, take), isErr);
+                pos += take;
+                chunks++;
+            }
+            if (chunks > 1)
+            {
+                // 只记一条汇总：超长行本身可能成片出现，逐段记会把诊断日志刷满
+                Logger lg2 = log;
+                if (lg2 != null)
+                    lg2.Diag("超长行（" + total + " 字符）已按语义边界拆成 " + chunks + " 段入日志", "JobRunner.Push");
+            }
         }
 
         private void Enqueue(string line, bool isErr)
@@ -556,18 +732,58 @@ namespace Rem.Engine
             if (line.Length == 0) return;
             lock (gate)
             {
-                // 队列爆掉时丢最旧的一半，并留一条显式提示；
-                // 早前是直接 Clear()，等于整段日志凭空消失且无任何痕迹。
-                if (queue.Count >= 20000)
+                // 有界背压（P1-1）：队列满了不再「一刀切丢最旧一半」，而是先等消费方把队列取走。
+                // 正常情况下独立消费线程几十毫秒就排空，这里几乎不会真的等到；
+                // 真等满 2 秒还满着（消费线程异常 / 界面被拖死），才降级丢弃，且只丢普通行：
+                // 队首（命令行、版本、参数）与错误行必须留着，否则排障时最关键的几行先没了。
+                if (queue.Count >= QueueMax)
                 {
-                    int drop = queue.Count / 2;
-                    for (int i = 0; i < drop; i++) queue.Dequeue();
-                    droppedLines += drop;
-                    queue.Enqueue(new LineItem("[日志过快] 已丢弃最旧 " + drop + " 行（本次任务累计丢弃 " + droppedLines
-                        + " 行，完整内容见日志文件）", true));
+                    int waited = 0;
+                    while (queue.Count >= QueueMax && waited < 2000)
+                    {
+                        Monitor.Wait(gate, 50);
+                        waited += 50;
+                    }
                 }
+                if (queue.Count >= QueueMax) DropOldestPlainLocked();
                 queue.Enqueue(new LineItem(line, isErr));
+                Monitor.PulseAll(gate);
             }
+        }
+
+        /// <summary>
+        /// 队列真的满了才走的降级路径：只丢最旧的普通行，队首 QueueKeepHead 行与全部错误行原样保留。
+        /// 调用方必须已持有 gate。返回实际丢弃行数。
+        /// </summary>
+        private int DropOldestPlainLocked()
+        {
+            int total = queue.Count;
+            if (total <= QueueKeepHead) return 0;
+            // 一次丢到 3/4：别每来一行就重建一遍队列
+            int target = total - Math.Max(1000, total / 4);
+            List<LineItem> keep = new List<LineItem>(target + 16);
+            int dropped = 0;
+            int seen = 0;
+            foreach (LineItem li in queue)
+            {
+                bool head = seen < QueueKeepHead;
+                bool err = li != null && li.IsErr;
+                if (!head && !err && keep.Count < target)
+                {
+                    dropped++;
+                    seen++;
+                    continue;
+                }
+                keep.Add(li);
+                seen++;
+            }
+            if (dropped <= 0) return 0;
+            queue.Clear();
+            for (int i = 0; i < keep.Count; i++) queue.Enqueue(keep[i]);
+            droppedLines += dropped;
+            queue.Enqueue(new LineItem("[日志过快] 队列已满，已丢弃最旧 " + dropped + " 行普通输出（本次任务累计丢弃 "
+                + droppedLines + " 行；首部命令与错误行均已保留，完整内容见日志文件）", true));
+            return dropped;
         }
 
         public List<LineItem> Drain()
@@ -577,17 +793,102 @@ namespace Rem.Engine
                 if (queue.Count == 0) return null;
                 List<LineItem> list = new List<LineItem>(queue);
                 queue.Clear();
+                // 唤醒因队列满而在 Enqueue 里等待的泵线程（P1-1 有界背压）
+                Monitor.PulseAll(gate);
                 return list;
             }
         }
 
         /// <summary>
-        /// 暂停/停止：必须让「引擎 + 它的 ffmpeg 等子进程」整棵树退出。
+        /// 批量取行（P1-3）：独立消费线程按批取走，避免一次把上万行全搬进内存再整块灌给界面。
+        /// </summary>
+        public List<LineItem> DrainBatch(int max)
+        {
+            lock (gate)
+            {
+                if (queue.Count == 0) return null;
+                int n = (max <= 0 || max > queue.Count) ? queue.Count : max;
+                List<LineItem> list = new List<LineItem>(n);
+                for (int i = 0; i < n; i++) list.Add(queue.Dequeue());
+                Monitor.PulseAll(gate);
+                return list;
+            }
+        }
+
+        /// <summary>本次任务是否有读取线程异常中断过（P1-1）：收尾时要如实告诉用户日志可能不完整。</summary>
+        public bool PumpError { get { return pumpError; } }
+
+        /// <summary>
+        /// 请求停止（P0-4）：UI 线程只做两件事——置 killed 标记、起一个后台收尾线程，然后立刻返回。
+        /// 早前把 Kill/WaitForExit(5000)/Join(1500)*2 全放在 UI 线程，混流阶段点暂停界面会僵住 5 秒以上。
+        /// </summary>
+        public void RequestStop()
+        {
+            // killed 必须在起线程之前置真：界面同一拍就可能去读 WasKilled，判断是不是「用户主动停的」
+            killed = true;
+            stopRequested = true;
+            // UI 线程单线程调用，无需加锁；只允许一个收尾线程
+            if (thStop != null) return;
+            Thread t = new Thread(StopLoop);
+            t.IsBackground = true;
+            t.Name = "re-stop";
+            thStop = t;
+            t.Start();
+        }
+
+        private void StopLoop()
+        {
+            try { StopCore(); }
+            catch (Exception ex)
+            {
+                Note.Swallow("JobRunner.StopCore", ex);
+                if (log != null) log.Diag("停止收尾异常：" + ex.Message + "\r\n" + ex.StackTrace, "JobRunner.Stop");
+            }
+            finally
+            {
+                stopDone = true;
+                // Dispose 期间收尾线程还没死透：句柄由这里统一释放，避免内核句柄泄漏
+                if (disposeAfterStop) CloseHandles();
+            }
+        }
+
+        /// <summary>停止收尾是否已完成（后台 stop 线程已跑完强杀、等回收与读取线程 Join）。</summary>
+        public bool StopCompleted { get { return stopDone; } }
+
+        /// <summary>
+        /// 等待停止收尾结束（最多 ms 毫秒）。只允许非 UI 线程调用——
+        /// UI 线程调它等于把 P0-4 又退回原样（界面照旧僵住）。
+        /// </summary>
+        public void WaitStop(int ms)
+        {
+            // 只有真发过停止信号才值得等：单独调 WaitStop 时顺手补一次请求，别干等一个没起的线程
+            if (!stopRequested) RequestStop();
+            try
+            {
+                Thread t = thStop;
+                if (t != null && t != Thread.CurrentThread) t.Join(ms);
+            }
+            catch (Exception ex) { Note.Swallow("JobRunner.WaitStop", ex); }
+        }
+
+        /// <summary>
+        /// 兼容入口：等价于 RequestStop() + 限时 WaitStop()。
+        /// 只给非 UI 线程与窗体关闭路径用；UI 线程一律改调 RequestStop()。
+        /// </summary>
+        public void Stop()
+        {
+            RequestStop();
+            WaitStop(6000);
+        }
+
+        /// <summary>
+        /// 停止收尾实体（原 Stop() 的同步实现，只在后台 stop 线程里跑）。
+        /// 必须让「引擎 + 它的 ffmpeg 等子进程」整棵树退出：
         /// 早前只 proc.Kill() 杀引擎本体——混流阶段的 ffmpeg 子进程会被留下，
         /// 继续占着成品文件与 CPU，且下一次同目录任务会因文件被占用而失败（P1-2）。
         /// 顺序：Job 对象整组终止 → 快照枚举后代自底向上强杀（Job 未生效时的兜底）→ 杀根进程 → 等回收。
         /// </summary>
-        public void Stop()
+        private void StopCore()
         {
             killed = true;
             int pid = -1;
@@ -609,6 +910,10 @@ namespace Rem.Engine
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
 
+            // P3-2/P3-5：停止关键路径留痕，便于把「已停止但账本仍开口」的僵尸任务对上号
+            if (log != null)
+                log.Diag("停止引擎进程 pid=" + pid + "，开始整组终止", "JobRunner.StopCore");
+
             // 子进程先死：父进程先被杀时，尚未退出的子进程会被过继给 explorer 继续跑
             int childKilled = 0;
             if (pid > 0)
@@ -620,8 +925,10 @@ namespace Rem.Engine
 
             try
             {
+                // P1-5：proc 已经自己退出时这里什么都不要做。早前还有一条 else if (pid > 0) TerminateByPid(pid)，
+                // 但进程退出后 pid 会被系统回收复用，拿缓存的 pid 再杀一次，杀掉的是别人家的进程。
+                // 引擎本体已退出的情况由上面的 JobObject 整组终止 + KillProcessTree 兜底。
                 if (proc != null && !proc.HasExited) proc.Kill();
-                else if (pid > 0) Native.TerminateByPid(pid);
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
             try
@@ -701,12 +1008,72 @@ namespace Rem.Engine
 
         public void Dispose()
         {
+            // P0-4：这里早前无条件 Join(500)*2，调用方多是 UI 线程，暂停/收尾时又白堵 1 秒。
+            // 现在调用方线程上一律不 Join：停止收尾线程还活着就把句柄交给它收（见 StopLoop 的 finally），
+            // 否则由一条后台回收线程去等读取线程退干净再释放——UI 拿到控制权就返回。
+            if (disposed) return;
+            disposed = true;
+            Thread t = thStop;
+            if (t != null && t.IsAlive)
+            {
+                disposeAfterStop = true;
+                return;
+            }
             try
             {
-                if (thOut != null) thOut.Join(500);
-                if (thErr != null) thErr.Join(500);
+                Thread d = new Thread(DisposeLoop);
+                d.IsBackground = true;
+                d.Name = "re-dispose";
+                d.Start();
+            }
+            catch (Exception __ex)
+            {
+                Note.Swallow(__ex);
+                CloseHandles();   // 起不了线程就退化成当场释放，至少不漏句柄
+            }
+        }
+
+        /// <summary>后台回收：给读取线程一个收尾窗口后再释放句柄，绝不占用 UI 线程。</summary>
+        private void DisposeLoop()
+        {
+            try
+            {
+                Thread a = thOut;
+                if (a != null && a != Thread.CurrentThread) a.Join(300);
+                Thread b = thErr;
+                if (b != null && b != Thread.CurrentThread) b.Join(300);
+                // P3-3：Join(300) 回来不等于读取线程已经退出——混流收尾阶段管道里还压着最后几行，
+                // 早前这里紧接着 CloseHandles()，句柄一关管道就断，尾部输出被吞掉，Pump 还会把
+                // IOException 记成"读取中断"。所以先确认泵线程真的退干净，最多再等 1.7 秒（合计约 2 秒），
+                // 仍未退出才放弃等待照常释放，绝不无限等。
+                int deadline = Environment.TickCount + 1700;
+                while (!PumpsExited() && Environment.TickCount < deadline)
+                    Thread.Sleep(50);
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
+            CloseHandles();
+        }
+
+        /// <summary>
+        /// 两个读取线程是否都已退出（P3-3）。调用线程自身也算"不是障碍"，
+        /// 避免在泵线程内部触发回收时把自己永远算成活着的那个。
+        /// </summary>
+        private bool PumpsExited()
+        {
+            try
+            {
+                Thread a = thOut;
+                Thread b = thErr;
+                bool ao = a == null || a == Thread.CurrentThread || !a.IsAlive;
+                bool bo = b == null || b == Thread.CurrentThread || !b.IsAlive;
+                return ao && bo;
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); return true; }
+        }
+
+        /// <summary>释放进程与 Job 句柄（不 Join 任何线程，幂等，任何线程都可调用）。</summary>
+        private void CloseHandles()
+        {
             try
             {
                 if (job != IntPtr.Zero)

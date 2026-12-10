@@ -331,6 +331,52 @@ namespace Rem.Core
         public const byte PK0 = 0x50;
         public const byte PK1 = 0x4B;
 
+        /// <summary>
+        /// P1-7：同一目录下的唯一临时文件名。固定 ".tmp" 后缀会在两个进程（或被拦下的第二实例）
+        /// 同时写同一份状态文件时互相踩掉对方刚写好的内容，换成「主机名-进程号-GUID」后各写各的。
+        /// </summary>
+        public static string UniqueTmp(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            string tag = "";
+            try { tag = Environment.MachineName + "-" + System.Diagnostics.Process.GetCurrentProcess().Id; }
+            catch (Exception __ex) { Note.Swallow(__ex); tag = "x"; }
+            return path + "." + tag + "-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+        }
+
+        /// <summary>
+        /// P1-7：取一份跨进程独占锁（.lock 文件，FileShare.None）。拿到返回非 null，用完必须 Unlock。
+        /// 抢不到就在 timeoutMs 内按 50ms 重试；仍失败返回 null——调用方据此跳过本次写入，
+        /// 既不阻塞界面也不硬抛异常。锁文件本身不删，避免「删掉别人刚建的锁」这种竞态。
+        /// </summary>
+        public static FileStream TryLock(string lockPath, int timeoutMs)
+        {
+            if (string.IsNullOrEmpty(lockPath)) return null;
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs < 0 ? 0 : timeoutMs);
+            while (true)
+            {
+                try
+                {
+                    return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (Exception __ex)
+                {
+                    Note.Swallow(__ex);
+                }
+                if (DateTime.UtcNow >= deadline) return null;
+                try { System.Threading.Thread.Sleep(50); }
+                catch (Exception __ex2) { Note.Swallow(__ex2); }
+            }
+        }
+
+        /// <summary>P1-7：释放 TryLock 拿到的锁；任何异常都不外抛。</summary>
+        public static void Unlock(FileStream fs)
+        {
+            if (fs == null) return;
+            try { fs.Dispose(); }
+            catch (Exception __ex) { Note.Swallow(__ex); }
+        }
+
         /// <summary>读文件头若干字节；失败返回空数组。</summary>
         public static byte[] Head(string path, int n)
         {

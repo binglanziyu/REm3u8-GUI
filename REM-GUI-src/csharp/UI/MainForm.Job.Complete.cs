@@ -32,7 +32,8 @@ namespace Rem.UI
             if (!r.TryFinish(out code))
             {
                 doneExitTicks++;
-                if (doneExitTicks == DoneExitWaitTicks) SetStatus("引擎仍在退出，请稍候", Theme.Orange);
+                // P3-4：窗口按任务规模自适应（后处理 / 大日志给得更宽），不再是一个死拍数
+                if (doneExitTicks == ExitWaitTicksNow()) SetStatus("引擎仍在退出，请稍候", Theme.Orange);
                 return;
             }
             doneExitTicks = 0;
@@ -40,11 +41,43 @@ namespace Rem.UI
             // 顺序很关键：必须先等进程真正退出、管道读完，再取队列。反过来的话等待期间
             // 管道里剩下的最后几行（往往就是真实错误原因）永远取不到（D11）
             bool killed = r.WasKilled;
-            List<LineItem> rest = r.Drain();
-            if (rest != null) HandleLines(rest);
+            string name = currentName();
 
-            // 阶段二 · 读取线程收尾：改成看 IsAlive 轮询，超 1 秒就不再等
-            if (!r.OutputDrained && doneDrainTicks < DoneDrainWaitTicks)
+            // P1-9：产物等待窗口与重启退避都必须放在「置 Idle、清 runner」之前做判断——
+            // 这两处都要早退重入，一旦放到收尾后半段，早退就把任务吊在半空（状态已 Idle 却没收尾）。
+            // 引擎（含 ffmpeg 混流）落盘常晚于进程退出，产物未现时先等一轮而不是立刻判失败。
+            bool hasProductNow = cfg.SkipDownload || HasProduct(lastDir, name);
+            if (!killed && code == 0 && !cfg.SkipDownload && !hasProductNow)
+            {
+                if (fgProductWaitStart == DateTime.MinValue) fgProductWaitStart = DateTime.Now;
+                if ((DateTime.Now - fgProductWaitStart).TotalMilliseconds < BgProductWaitMs)
+                {
+                    SetStatus("正在确认产物落盘…", Theme.Orange);
+                    return;
+                }
+            }
+            fgProductWaitStart = DateTime.MinValue;
+            // P1-9：自动重启的退避窗口未到就先挂着，下一拍再来——
+            // 「起来就挂、挂了立刻起」是重启风暴的典型形态，白烧带宽还刷屏
+            bool failedNow = !killed && (code != 0 || !hasProductNow);
+            if (failedNow && fgRestartCount > 0 && DateTime.Now < fgNextRestartAt)
+            {
+                SetStatus("自动重试等待中…", Theme.Orange);
+                return;
+            }
+
+            // P1-1：读管道的线程若中途炸了，日志会静默断流；泵那边已留痕，这里必须让用户看见
+            if (r.PumpError) log.Warn(">> 引擎输出读取曾中断，本任务日志可能不完整（详见内部异常记录）");
+            // P1-3：先收掉输出消费线程，再自己取残行——否则收尾判定的那批行会被消费线程半路截走，
+            // 先后顺序（保序渲染）也保证不了。StopDrain 只 join 一小会儿，消费线程一拍 20ms，基本瞬时。
+            StopDrain(300);
+            // P1-3：残余行先并进积压再整体渲染到底——失败判定依赖 HandleLines 里置的
+            // sawJobFailed / 产物校验，这里必须冲到见底，不能只渲染一拍的量
+            AppendJobLines(r.DrainBatch(0));
+            FlushJobLinesAll();
+
+            // 阶段二 · 读取线程收尾：改成看 IsAlive 轮询，超时窗口同样按日志体量自适应（P3-4）
+            if (!r.OutputDrained && doneDrainTicks < DrainWaitTicksNow())
             {
                 doneDrainTicks++;
                 return;
@@ -52,15 +85,15 @@ namespace Rem.UI
             doneDrainTicks = 0;
             int dropped = r.DroppedLines;
             r.Dispose();
-            // 读取线程退出后仍可能有残余行落到队列里，再补取一次
-            List<LineItem> tail = r.Drain();
-            if (tail != null) HandleLines(tail);
+            // 读取线程退出后仍可能有残余行落到队列里，再补取一次（同样走积压，保序）
+            AppendJobLines(r.DrainBatch(0));
+            FlushJobLinesAll();
             runner = null;
 
             state = RunState.Idle;
+            SyncEngineInUse();   // P1-6：前台收尾后这条不再占用引擎版本
             btnStart.Enabled = true;
 
-            string name = currentName();
             TimeSpan el = DateTime.Now - jobStart;
 
             // 失败判定 = 退出码非 0，或退出码 0 但日志里已出现引擎的失败信号
@@ -70,8 +103,12 @@ namespace Rem.UI
             // 清掉之后若补片自己也没救回来，这里就再也看不出这轮本该判失败，于是 code==0 被误判成功（D14）
             // 产物兜底校验：引擎换措辞后文本匹配会漏，“成功”却没生成任何产物的一律按失败处理
             // （仅解析不下载除外），防止误判成功后清掉续传与分片
-            bool noProduct = !killed && !cfg.SkipDownload && !HasProduct(lastDir, name);
-            bool jobFailed = !killed && (code != 0 || sawJobFailed || noProduct);
+            // P1-9：等待窗口已在前面处置，这里以同一份判定收口，不再重复探测磁盘。
+            bool noProduct = !killed && !hasProductNow;
+            // P1-9：成败以退出码为主——退出码 0 且产物在，就不再拿日志里的失败字样否决成品；
+            // 那个信号降级为「可疑」，成功后保留续传与分片，由用户确认成品无误后自行清理。
+            bool jobFailed = !killed && (code != 0 || noProduct);
+            bool suspectOk = !jobFailed && !killed && code == 0 && sawJobFailed && !cfg.SkipDownload;
             if (jobFailed)
             {
                 if (TryAutoPatch(code))
@@ -85,6 +122,9 @@ namespace Rem.UI
             bool canResume = !string.IsNullOrEmpty(currentResumeFile) && File.Exists(currentResumeFile);
             resumeReady = canResume;
 
+            // P3-5：收口结论先记在这个局部里，三个分支各自填写，最后统一入账
+            string obsResult = "失败";
+
             if (killed)
             {
                 if (cancelRequested)
@@ -92,6 +132,7 @@ namespace Rem.UI
                     // 右键「取消任务」：续传信息作废，任务记失败并注明「已取消」，
                     // 但队列不跟着停——取消的只是这一条
                     cancelRequested = false;
+                    obsResult = "已取消";
                     RemoveResume();
                     log.Warn(">> 已取消：" + name);
                     log.Dim(">> 续传信息已作废；已下的分片仍留在 .parts 目录，需要空间可手动清理");
@@ -103,6 +144,7 @@ namespace Rem.UI
                 else
                 {
                     log.Warn(">> 已暂停：" + name + "   进度已保留，右键「继续下载」接着下");
+                    obsResult = "已暂停";
                     SetStatus("已暂停", Theme.Orange);
                     SetTitleState("■ 已暂停");
                     // 暂停即停住队列：不自动跑下一条，等用户右键「继续下载」或点「开始下载」
@@ -113,13 +155,22 @@ namespace Rem.UI
             }
             else if (!jobFailed)
             {
+                obsResult = suspectOk ? "完成(可疑)" : "完成";
                 jobOk++;
                 log.Ok(">> 完成：" + name + "  耗时 " + FormatDuration(el));
                 SetStatus("完成：" + name, Theme.Green);
-                RemoveResume();
-                PruneParts();
-                // 成功后没有可续传的东西：按钮收回「暂停」禁用态
-                resumeReady = false;
+                if (suspectOk)
+                {
+                    // P1-9：可疑成功不清数据——续传文件与分片留一份，确认成品能正常播放后由用户自己清
+                    log.Warn(">> 日志里出现过引擎报错字样，本次仍按完成处理；续传文件与分片暂不清理，确认成品可正常播放后可手动删除");
+                }
+                else
+                {
+                    RemoveResume();
+                    PruneParts();
+                    // 成功后没有可续传的东西：按钮收回「暂停」禁用态
+                    resumeReady = false;
+                }
                 prog.Pct = 100;
                 if (prog.Total > 0) prog.Done = prog.Total;   // 完成即 100%：分片计数同步拉齐，口径一致
                 prog.Speed = "";                              // 完成后不该再挂着最后一帧的瞬时速率
@@ -157,6 +208,10 @@ namespace Rem.UI
 
             if (dropped > 0)
                 log.Warn(">> 本次共丢弃 " + dropped + " 行日志（输出过快，界面队列上限 20000 行），完整内容见日志文件");
+
+            // P3-5：收口入账——耗时账本、退出码、丢行、重启次数一次写全，并顺带打一份对账表
+            ObsEnd(obsFgId, obsResult, code, dropped, el,
+                killed ? (cancelRequested ? "用户取消" : "用户暂停") : (jobFailed ? "见上方失败原因" : ""));
 
             log.Dim(">> 累计 成功 " + jobOk + " / 失败 " + jobFail);
             log.FlushFile();
@@ -197,32 +252,10 @@ namespace Rem.UI
             sawJobFailed = false;
             log.Warn(">> 自动补片 2/2：重新下载后仍有缺失，改用前后相邻分片顶替");
 
-            PatchReport pr;
-            try
-            {
-                pr = SegmentPatcher.Patch(lastTmp, true, log, cfg.PatchPercent);
-            }
-            catch (Exception ex)
-            {
-                log.Err(">> 补片异常：" + ex.Message);
-                return false;
-            }
-            if (pr == null || pr.Patched == 0)
-            {
-                log.Warn(">> 补片结果：" + (pr == null ? "无" : pr.Summary) + "，无法继续");
-                return false;
-            }
-
-            // 口径交代清楚：未下载是干净空位（顶替补齐还能续传换回真片），残片才是真坏料，
-            // 残片率超限才放弃——两者混算曾把一次大缺口判成「缺口过大」直接堵死补片
-            if (pr.Bad > 0 || pr.Absent > 0)
-            {
-                log.Dim(">> 补片口径：未下载 " + pr.Absent + " 片（无文件，直接顶替）、已落盘残损 "
-                        + pr.Bad + " 片（按 AES 长度/Tail 对齐判坏，超残片率上限才放弃）");
-            }
-
-            log.Ok(">> 补片结果：" + pr.Summary + "，分片已补齐，继续合并");
-            return RestartRun();
+            // P1-2：补片要逐片开文件、按 AES 长度/Tail 判坏、必要时顶替重写，几千片就是秒级，
+            // 不能留在 UI 线程上。这里只发起，判定与续跑由 FinishPatch 回投后继续。
+            StartPatchAsync(lastTmp, cfg.PatchPercent);
+            return true;
         }
 
         /// <summary>
@@ -233,8 +266,20 @@ namespace Rem.UI
         {
             try
             {
+                // P1-9：次数预算 + 退避。补片本身已有 patchStage ≤2 的预算，这里再记一个独立计数，
+                // 供收尾判定做退避等待（退避窗口内不收尾、不重启，下一拍再看）。
+                if (fgRestartCount >= BgMaxAutoRestart)
+                {
+                    log.Warn(">> 自动重启已达 " + BgMaxAutoRestart + " 次上限，不再自动重试");
+                    return false;
+                }
+                fgRestartCount++;
+                ObsRestart(obsFgId, "前台自动重启（补片续跑）");
+                fgNextRestartAt = DateTime.Now.AddMilliseconds(BgRestartBackoffMs * fgRestartCount);
                 // 名字框为空时补回上次的实际文件名：否则续跑会算出一个新名字，另存成另一个文件
                 if (lastName.Length > 0 && txtName.Text.Trim().Length == 0) txtName.Text = lastName;
+                // 标记「这是自动重启」：BeginRun 里据此不清零重启计数，用户手动起跑才清零
+                fgRestarting = true;
                 BeginRun(null, lastUrl, lastDir, lastExe, lastFF, lastTmp);
                 return runner != null;
             }
@@ -256,8 +301,25 @@ namespace Rem.UI
                 j.Set("name", args.SaveName);
                 j.Set("tmp", args.TmpDir);
                 j.Set("created", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-                string path = Path.Combine(args.SaveDir, args.SaveName + ".resume.json");
+                // P0-1 根治：续传文件也带任务 Id 后缀（<名字>.<id8>.resume.json），
+                // 同名任务各写各的，不再互相覆盖。旧版 <名字>.resume.json 顺手清掉，
+                // 否则同一任务会同时存在两份 resume，拖入时会重复入队。
+                string path = Path.Combine(args.SaveDir,
+                    TmpGuard.NameWithId(args.SaveName, args.TaskId) + ".resume.json");
                 File.WriteAllText(path, j.ToJson(), new UTF8Encoding(false));
+                string legacy = Path.Combine(args.SaveDir, args.SaveName + ".resume.json");
+                if (!string.Equals(legacy, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        if (File.Exists(legacy))
+                        {
+                            File.Delete(legacy);
+                            log.Dim(">> 旧版续传文件已被带 Id 的新文件取代：" + legacy);
+                        }
+                    }
+                    catch (Exception __lex) { Note.Swallow(__lex); }
+                }
                 return path;
             }
             catch (Exception __ex)

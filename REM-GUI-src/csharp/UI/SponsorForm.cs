@@ -1,4 +1,4 @@
-// =====================================================================
+﻿// =====================================================================
 //  UI\SponsorForm.cs — 「赞助一下~」窗口
 //  赞赏码以清单资源内嵌在 exe 里（sponsor_wechat.png），单张居中展示，
 //  运行时不读任何外部文件，移动 exe 到别处也能正常显示。
@@ -152,6 +152,8 @@ namespace Rem.UI
             }
             catch (Exception ex)
             {
+                // 内嵌资源缺失 / 损坏不该静默：留一条痕（hint 仍照旧回给 UI 显示）
+                Note.Swallow("Sponsor.ReadImage", ex);
                 hint = ex.Message;
                 return null;
             }

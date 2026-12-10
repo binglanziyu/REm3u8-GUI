@@ -18,8 +18,23 @@ public static class Program
     /// <summary>应用版本：配置文件、窗口标题、日志首行统一取这里。</summary>
     public const string Version = "3.2.0";
 
-    /// <summary>单实例互斥体名（Local\ 作用域，多用户会话互不干扰）。</summary>
-    private const string MutexName = "Local\\REM-GUI-Single-7F1C4A2E";
+    /// <summary>
+    /// 单实例互斥体名（P1-7）。原先只有 Local\ 作用域：同一台机器上另一个登录会话
+    /// （远程桌面 / 切换用户 / 以管理员另开会话）能再起一份，两个进程同时扫同一份
+    /// jobs.json 与 config.json，交叠写入就把队列和配置写成半截。
+    /// 现在优先用 Global\，权限不足（受限账户）时自动回退 Local\，行为与旧版一致。
+    /// </summary>
+    private const string MutexNameGlobal = "Global\\REM-GUI-Single-7F1C4A2E";
+    private const string MutexNameLocal = "Local\\REM-GUI-Single-7F1C4A2E";
+
+    /// <summary>P1-7：唤醒来宾事件名。第二个实例抢锁失败后 Set 它，让已开窗口自己跳到前台。</summary>
+    private const string WakeNameGlobal = "Global\\REM-GUI-Wake-7F1C4A2E";
+    private const string WakeNameLocal = "Local\\REM-GUI-Wake-7F1C4A2E";
+
+    /// <summary>已运行实例的前台回调：由 MainForm 在 OnShown 里挂上。</summary>
+    public static Action WakeSink = null;
+
+    private static EventWaitHandle wakeEvent = null;
 
     /// <summary>进程入口时刻（毫秒），用于冷启动耗时自测。</summary>
     public static readonly int StartTick = Environment.TickCount;
@@ -38,11 +53,25 @@ public static class Program
         bool isFirst = true;
         try
         {
-            mutex = new Mutex(true, MutexName, out isFirst);
+            mutex = new Mutex(true, MutexNameGlobal, out isFirst);
         }
-        catch (Exception __ex)
+        catch (UnauthorizedAccessException ex0)
         {
-            Note.Swallow(__ex);
+            // P1-7：Global\ 在受限账户下可能没权限创建；回退 Local\，保证旧行为不被打破
+            Note.Swallow(ex0);
+            try
+            {
+                mutex = new Mutex(true, MutexNameLocal, out isFirst);
+            }
+            catch (Exception __ex)
+            {
+                Note.Swallow(__ex);
+                isFirst = true;
+            }
+        }
+        catch (Exception __ex2)
+        {
+            Note.Swallow(__ex2);
             isFirst = true;
         }
 
@@ -51,6 +80,9 @@ public static class Program
             Handoff(args);
             return;
         }
+
+        // P1-7：首个实例负责建唤醒来宾事件，第二个实例被拦下时用它叫醒这份窗口
+        StartWakeListener();
 
         // ---------- 2. 网络栈：显式开 TLS 1.2/1.3，默认 SystemDefault 在本机会协商失败 ----------
         EnableModernTls();
@@ -83,6 +115,12 @@ public static class Program
             Diag("[swallow] " + tag + " :: " + ex.GetType().Name + ": " + ex.Message);
         };
 
+        // F-5：HEAD 预检的原始状态码留痕（206 会被归一成 200，不记就分不出是否支持 Range）
+        Http.Diag = delegate (string msg)
+        {
+            Diag("[http] " + msg);
+        };
+
         // ---------- 5. 外部链接先写中转文件，窗体显示后由界面取走 ----------
         if (args != null && args.Length > 0)
         {
@@ -93,6 +131,8 @@ public static class Program
         {
             using (MainForm form = new MainForm())
             {
+                // P2-10：登记主窗体，供异常处理器把提示 Post 回 UI 线程（异常回调栈里不再弹模态框）
+                uiForm = form;
                 Application.Run(form);
             }
         }
@@ -120,19 +160,105 @@ public static class Program
         try
         {
             AppPaths.Init();
-            if (args != null && args.Length > 0)
+            if (args != null && args.Length > 0) WriteDropFile(args);
+
+            // P1-7：先把已开窗口叫到前台，再退出本进程。旧版只弹一句「已经在运行」，
+            // 用户双击图标或右键「打开」链接时看起来毫无反应（窗口可能被最小化或压在别的窗口后）。
+            bool woke = SignalWake();
+            if (woke) return;
+
+            if (args == null || args.Length == 0)
             {
-                WriteDropFile(args);
-                return;
+                // 事件没建起来（极老版本实例 / 权限被拒）：退回旧行为，只做提示
+                MessageBox.Show("REM-GUI 已经在运行。\r\n\r\n把链接或续传文件拖到已开窗口即可。",
+                    "REM-GUI", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-            // 无参数启动的第二个实例：仅提示，不抢焦点
-            MessageBox.Show("REM-GUI 已经在运行。\r\n\r\n把链接或续传文件拖到已开窗口即可。",
-                "REM-GUI", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
         {
             Diag("转交失败：" + ex.Message);
         }
+    }
+
+    // ========================= 单实例唤醒（P1-7） =========================
+    /// <summary>首个实例：建唤醒来宾事件并起后台等待线程；事件回调只做「请把窗口叫到前台」。</summary>
+    private static void StartWakeListener()
+    {
+        try
+        {
+            try
+            {
+                wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeNameGlobal);
+            }
+            catch (UnauthorizedAccessException ex0)
+            {
+                Note.Swallow(ex0);
+                wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeNameLocal);
+            }
+        }
+        catch (Exception ex)
+        {
+            Note.Swallow(ex);
+            wakeEvent = null;
+            return;   // 事件建不起来不影响主流程，只是第二个实例退化成「只提示」
+        }
+
+        try
+        {
+            Thread th = new Thread(new ThreadStart(WakeLoop));
+            th.IsBackground = true;
+            th.Name = "wake-listen";
+            th.Start();
+        }
+        catch (Exception ex)
+        {
+            Note.Swallow(ex);
+        }
+    }
+
+    private static void WakeLoop()
+    {
+        while (true)
+        {
+            EventWaitHandle h = wakeEvent;
+            if (h == null) return;
+            bool got = false;
+            try { got = h.WaitOne(1000); }
+            catch (ObjectDisposedException ex0) { Note.Swallow(ex0); return; }
+            catch (Exception ex) { Note.Swallow(ex); return; }
+            if (!got) continue;
+            Action sink = WakeSink;
+            if (sink == null) continue;
+            try { sink(); }
+            catch (Exception ex) { Note.Swallow(ex); }
+        }
+    }
+
+    /// <summary>
+    /// 第二个实例：Set 事件让已开窗口自己跳前台。返回 true 表示已送达（可直接退出），
+    /// false 表示没有可用的等待者（调用方退回弹框提示）。
+    /// </summary>
+    private static bool SignalWake()
+    {
+        string[] names = new string[] { WakeNameGlobal, WakeNameLocal };
+        for (int i = 0; i < names.Length; i++)
+        {
+            try
+            {
+                EventWaitHandle h;
+                if (!EventWaitHandle.TryOpenExisting(names[i], out h)) continue;
+                try { h.Set(); }
+                catch (Exception ex) { Note.Swallow(ex); }
+                try { h.Dispose(); }
+                catch (Exception ex2) { Note.Swallow(ex2); }
+                return true;
+            }
+            catch (Exception ex3)
+            {
+                Note.Swallow(ex3);
+            }
+        }
+        return false;
     }
 
     private static void WriteDropFile(string[] args)
@@ -206,30 +332,59 @@ public static class Program
     }
 
     // ========================= 异常 =========================
-    private static readonly object promptGate = new object();
-    private static DateTime lastPrompt = DateTime.MinValue;
+    // P2-10：节流状态改为无锁原子变量，弹窗改由消息循环投递。
+    // 旧实现把 lock(promptGate) 放在 UI 线程的异常回调里：只要弹窗期间有其它线程持有该锁，
+    // UI 线程就会在异常处理路径上被同步阻塞；而 MessageBox 自身泵消息又会让重入的异常
+    // 再走一遍节流判断，异常风暴时界面表现为假死。现在异常回调栈里只剩「写日志 + 抢窗口 + Post」。
+    private static long lastPromptTicks = 0;
+    private static Form uiForm;          // Main 里创建的主窗体，仅用于把异常提示 Post 回 UI 线程
+    private const int PromptThrottleSeconds = 30;
+
+    /// <summary>
+    /// 无锁抢占「提示窗口」：距上次提示满 seconds 秒才返回 true，且只有 CAS 成功的调用者拿到。
+    /// 用 Interlocked 而不是 lock —— 这段代码跑在 UI 线程的异常处理路径上，不允许有争锁阻塞。
+    /// </summary>
+    private static bool TryEnterPromptWindow(int seconds)
+    {
+        long now = DateTime.Now.Ticks;
+        long prev = Interlocked.Read(ref lastPromptTicks);
+        if (prev != 0)
+        {
+            long gapTicks = now - prev;
+            if (gapTicks > 0 && TimeSpan.FromTicks(gapTicks).TotalSeconds < seconds) return false;
+        }
+        return Interlocked.CompareExchange(ref lastPromptTicks, now, prev) == prev;
+    }
 
     private static void OnThreadException(object sender, ThreadExceptionEventArgs e)
     {
         string detail = (e == null || e.Exception == null) ? "" : e.Exception.ToString();
         Diag("UI 线程异常：" + detail);
         // 只写日志不提示等于用户侧完全无感知：这里给一次提示，并做 30 秒节流避免连环弹窗
-        bool show = false;
-        lock (promptGate)
+        if (!TryEnterPromptWindow(PromptThrottleSeconds)) return;
+        string firstLine = detail;
+        int nl = firstLine.IndexOf('\n');
+        if (nl > 0) firstLine = firstLine.Substring(0, nl);
+        if (firstLine.Length > 300) firstLine = firstLine.Substring(0, 300) + " …";
+        // 异步投递：异常回调栈立刻返回，界面不会被模态框卡在异常现场
+        Form f = uiForm;
+        if (f != null && !f.IsDisposed && f.IsHandleCreated)
         {
-            if ((DateTime.Now - lastPrompt).TotalSeconds >= 30)
+            try
             {
-                lastPrompt = DateTime.Now;
-                show = true;
+                f.BeginInvoke((MethodInvoker)delegate { ShowThreadExceptionBox(firstLine); });
+                return;
             }
+            catch (Exception postEx) { Note.Swallow("Program.UiPost", postEx); }
         }
-        if (!show) return;
+        // 窗体还没起来 / 句柄未建（早期异常）：只能同步弹，否则用户完全无感知
+        ShowThreadExceptionBox(firstLine);
+    }
+
+    private static void ShowThreadExceptionBox(string firstLine)
+    {
         try
         {
-            string firstLine = detail;
-            int nl = firstLine.IndexOf('\n');
-            if (nl > 0) firstLine = firstLine.Substring(0, nl);
-            if (firstLine.Length > 300) firstLine = firstLine.Substring(0, 300) + " …";
             MessageBox.Show(
                 "程序内部出现异常，已记录到本地日志文件，可以继续使用。\r\n\r\n"
                 + firstLine + "\r\n\r\n日志：" + AppPaths.DiagFile,

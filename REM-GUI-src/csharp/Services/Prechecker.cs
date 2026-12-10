@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Rem.Core;
 
 namespace Rem.Services
@@ -156,10 +157,32 @@ namespace Rem.Services
             // 首片和尾片都探一次：失效链接常见于尾部（签名过期后正好断在最后几个分片）
             string badSeg = "";
             int badStatus = 0;
-            ProbeSegment(url, firstSeg, cfg, ref badSeg, ref badStatus);
-            if (badSeg.Length == 0 && lastSeg.Length > 0 && !string.Equals(lastSeg, firstSeg, StringComparison.Ordinal))
+            string badSegLast = "";
+            int badStatusLast = 0;
+            bool needLast = lastSeg.Length > 0 && !string.Equals(lastSeg, firstSeg, StringComparison.Ordinal);
+            if (!needLast)
             {
-                ProbeSegment(url, lastSeg, cfg, ref badSeg, ref badStatus);
+                ProbeSegment(url, firstSeg, cfg, ref badSeg, ref badStatus);
+            }
+            else
+            {
+                // P2-1：首尾两片并行探（真实并发由 probeGate 封顶 2），串行两次 HEAD 等于把等待翻倍。
+                // 尾片线程结果先落各自变量，等两路都回来再合并，避免把「首片正常」误当整体正常。
+                Thread thLast = new Thread(delegate ()
+                {
+                    ProbeSegment(url, lastSeg, cfg, ref badSegLast, ref badStatusLast);
+                });
+                thLast.IsBackground = true;
+                thLast.Name = "precheck-last";
+                thLast.Start();
+                ProbeSegment(url, firstSeg, cfg, ref badSeg, ref badStatus);
+                try { thLast.Join(20000); }
+                catch (Exception __ex) { Note.Swallow(__ex); }
+                if (badSeg.Length == 0 && badSegLast.Length > 0)
+                {
+                    badSeg = badSegLast;
+                    badStatus = badStatusLast;
+                }
             }
             if (badSeg.Length > 0)
             {
@@ -177,6 +200,41 @@ namespace Rem.Services
             return r;
         }
 
+        /// <summary>
+        /// P2-1：分片探活的并发闸门。预检可能同时探首尾两片（后续还会扩到中间抽样），
+        /// 不设上限时每个探测各占一条连接，弱网下会把本就紧张的带宽挤光，反而更容易超时判死。
+        /// </summary>
+        private static readonly SemaphoreSlim probeGate = new SemaphoreSlim(2, 2);
+
+        /// <summary>
+        /// P2-1：带指数退避的 HEAD。5xx 与连接失败（返回 0）都视为瞬时抖动，
+        /// 按 200ms→400ms→800ms 退避重试最多 3 次；4xx 是确定性结论，立即返回不再浪费请求。
+        /// </summary>
+        private static int HeadWithBackoff(string abs, AppConfig cfg)
+        {
+            int st = 0;
+            int wait = 200;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                probeGate.Wait();
+                try
+                {
+                    st = Http.Head(abs, cfg, cfg == null ? "" : cfg.Headers, 10000);
+                }
+                finally
+                {
+                    probeGate.Release();
+                }
+                // 0 = 连不上/超时，>=500 = 服务端抖动：都值得退避后再问一次
+                if (st != 0 && st < 500) return st;
+                if (attempt == 2) break;
+                try { Thread.Sleep(wait); }
+                catch (Exception __ex) { Note.Swallow(__ex); break; }
+                wait = wait * 2;
+            }
+            return st;
+        }
+
         /// <summary>探测单个分片；不可用时把地址与状态码带出，供上层给出明确中止原因。</summary>
         private static void ProbeSegment(string baseUrl, string seg, AppConfig cfg, ref string badSeg, ref int badStatus)
         {
@@ -184,7 +242,7 @@ namespace Rem.Services
             string abs;
             try { abs = new Uri(new Uri(baseUrl), seg).ToString(); }
             catch (Exception __ex) { Note.Swallow(__ex); abs = seg; }
-            int st = Http.Head(abs, cfg, cfg == null ? "" : cfg.Headers, 10000);
+            int st = HeadWithBackoff(abs, cfg);
             if (st == 401 || st == 403 || st == 404)
             {
                 badSeg = abs;

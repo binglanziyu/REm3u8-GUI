@@ -10,6 +10,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Rem.Core;
 
 namespace Rem.Services
@@ -169,6 +170,16 @@ namespace Rem.Services
     {
         public static UpdateResult Check(UpdateManifest m, string installedVer, string appVer, AppConfig cfg, Logger log)
         {
+            // 兼容入口：不给取消令牌时用空令牌，行为与旧版一致
+            return Check(m, installedVer, appVer, cfg, log, default(CancellationToken));
+        }
+
+        /// <summary>
+        /// P2-3：带取消令牌的版本。镜像竞速与测速改为「最多 3 路并发」，用户关窗或再次触发检查时
+        /// 由调用方 Cancel，in-flight 的探测会尽快退出，不再拖住进程退出。
+        /// </summary>
+        public static UpdateResult Check(UpdateManifest m, string installedVer, string appVer, AppConfig cfg, Logger log, CancellationToken ct)
+        {
             UpdateResult r = new UpdateResult();
 
             // GUI 自身版本：先拿清单里的 version 与运行中程序版本做纯本地比对，
@@ -203,27 +214,37 @@ namespace Rem.Services
             string bestMirror = "";
             int okCount = 0;
 
+            // P2-3：镜像竞速改成并发（闸门限 3 路）。原来 4~6 个镜像串行，每个 6s 超时，
+            // 全都不通时要白等半分多钟，而界面这时只显示「正在检查更新…」。
+            List<MirrorProbe> apiProbes = new List<MirrorProbe>();
             for (int i = 0; i < m.Mirrors.Count; i++)
             {
-                string mirror = m.Mirrors[i] == null ? "" : m.Mirrors[i].Trim();
-                string url = mirror.Length == 0 ? apiPath : Combine(mirror, apiPath);
-                int status;
-                long ms;
-                string body = Http.GetText(url, cfg, 6000, out status, out ms);
+                MirrorProbe p = new MirrorProbe();
+                p.Index = i;
+                p.Mirror = m.Mirrors[i] == null ? "" : m.Mirrors[i].Trim();
+                p.Url = p.Mirror.Length == 0 ? apiPath : Combine(p.Mirror, apiPath);
+                apiProbes.Add(p);
+            }
+            RunMirrorProbes(apiProbes, cfg, 6000, false, 0, ct);
+
+            for (int i = 0; i < apiProbes.Count; i++)
+            {
+                MirrorProbe p = apiProbes[i];
+                string body = p.Body;
                 if (body == null || body.Length < 10)
                 {
-                    if (log != null) log.Diag("镜像请求失败 " + (mirror.Length == 0 ? "直连" : mirror) + " status=" + status + " ms=" + ms + " (" + Http.LastError + ")", "Update");
+                    if (log != null) log.Diag("镜像请求失败 " + (p.Mirror.Length == 0 ? "直连" : p.Mirror) + " status=" + p.Status + " ms=" + p.Ms + " (" + p.Err + ")", "Update");
                     continue;
                 }
                 JVal j = JVal.Parse(body);
                 string tag = j.GetStr("tag_name", "");
                 if (tag.Length == 0) continue;
                 okCount++;
-                if (ms < bestMs)
+                if (p.Ms < bestMs)
                 {
-                    bestMs = (int)ms;
+                    bestMs = (int)p.Ms;
                     best = j;
-                    bestMirror = mirror;
+                    bestMirror = p.Mirror;
                 }
             }
 
@@ -279,19 +300,29 @@ namespace Rem.Services
             {
                 int bestKbps = -1;
                 string speedMirror = bestMirror;
+                // P2-3：测速同样并发（闸门限 3 路）。串行测 6 个镜像 × 9s 超时最坏近一分钟，
+                // 而且后测的镜像会受前面探测占带宽影响，测出来的排序本身就不可靠。
+                List<MirrorProbe> speedProbes = new List<MirrorProbe>();
                 for (int i = 0; i < m.Mirrors.Count; i++)
                 {
-                    string mirror = m.Mirrors[i] == null ? "" : m.Mirrors[i].Trim();
-                    string url = mirror.Length == 0 ? assetUrl : Combine(mirror, assetUrl);
-                    int st;
-                    long ms;
-                    byte[] data = Http.GetBytes(url, cfg, 9000, 65536, out st, out ms);
-                    if (data == null || data.Length < 4096 || ms <= 0) continue;
-                    int kbps = (int)(data.Length / 1024.0 * 1000.0 / ms);
+                    MirrorProbe p = new MirrorProbe();
+                    p.Index = i;
+                    p.Mirror = m.Mirrors[i] == null ? "" : m.Mirrors[i].Trim();
+                    p.Url = p.Mirror.Length == 0 ? assetUrl : Combine(p.Mirror, assetUrl);
+                    speedProbes.Add(p);
+                }
+                RunMirrorProbes(speedProbes, cfg, 9000, true, 65536, ct);
+
+                for (int i = 0; i < speedProbes.Count; i++)
+                {
+                    MirrorProbe p = speedProbes[i];
+                    byte[] data = p.Data;
+                    if (data == null || data.Length < 4096 || p.Ms <= 0) continue;
+                    int kbps = (int)(data.Length / 1024.0 * 1000.0 / p.Ms);
                     if (kbps > bestKbps)
                     {
                         bestKbps = kbps;
-                        speedMirror = mirror;
+                        speedMirror = p.Mirror;
                     }
                 }
                 r.Kbps = bestKbps;
@@ -314,6 +345,102 @@ namespace Rem.Services
             else r.Message = "已是最新 " + Ver.Display(r.LatestTag);
             // 程序自身版本的结论单独给出，不混进"引擎已是最新"的文案里误导用户
             return r;
+        }
+
+        // ------------------------------------------------------------------
+        //  P2-3：镜像并发探测
+        // ------------------------------------------------------------------
+
+        /// <summary>镜像探测任务载体：每个镜像一个，结果只由执行它的线程写、由主流程统一读。</summary>
+        private sealed class MirrorProbe
+        {
+            public int Index;
+            public string Mirror = "";
+            public string Url = "";
+            public string Body = "";
+            public byte[] Data = null;
+            public int Status = 0;
+            public long Ms = 0;
+            public string Err = "";
+            public bool Done = false;
+        }
+
+        /// <summary>镜像并发闸门：同时最多 3 路，避免把带宽全占满反而测出更差的数字。</summary>
+        private static readonly SemaphoreSlim mirrorGate = new SemaphoreSlim(3, 3);
+
+        /// <summary>
+        /// P2-3：并发跑一批镜像探测，闸门限 3 路，支持取消。
+        /// asBytes=true 走 GetBytes（测速用，maxBytes 封顶 64KB），false 走 GetText（查版本用）。
+        /// 每个探测各自记录状态码、耗时与错误原因——Http.LastError 是 ThreadStatic 的，
+        /// 必须在执行线程上取，回主线程再取就串味了。
+        /// </summary>
+        private static void RunMirrorProbes(List<MirrorProbe> items, AppConfig cfg, int timeoutMs,
+                                            bool asBytes, int maxBytes, CancellationToken ct)
+        {
+            if (items == null || items.Count == 0) return;
+
+            List<Thread> ths = new List<Thread>();
+            for (int i = 0; i < items.Count; i++)
+            {
+                MirrorProbe p = items[i];
+                Thread th = new Thread(delegate ()
+                {
+                    if (ct.IsCancellationRequested) return;
+                    bool got = false;
+                    try
+                    {
+                        // 等闸门时也要能被取消，否则 Cancel 之后还得排队等十几秒才退出
+                        got = mirrorGate.Wait(20000, ct);
+                    }
+                    catch (Exception __ex)
+                    {
+                        Note.Swallow(__ex);
+                        return;
+                    }
+                    if (!got) return;
+
+                    try
+                    {
+                        if (ct.IsCancellationRequested) return;
+                        int st;
+                        long ms;
+                        if (asBytes)
+                        {
+                            byte[] data = Http.GetBytes(p.Url, cfg, timeoutMs, maxBytes, out st, out ms);
+                            p.Data = data;
+                        }
+                        else
+                        {
+                            p.Body = Http.GetText(p.Url, cfg, timeoutMs, out st, out ms);
+                        }
+                        p.Status = st;
+                        p.Ms = ms;
+                        p.Err = Http.LastError;   // 必须在同一线程取
+                        p.Done = true;
+                    }
+                    catch (Exception __ex2)
+                    {
+                        Note.Swallow(__ex2);
+                    }
+                    finally
+                    {
+                        try { mirrorGate.Release(); }
+                        catch (Exception __ex3) { Note.Swallow(__ex3); }
+                    }
+                });
+                th.IsBackground = true;
+                th.Name = "mirror-probe";
+                ths.Add(th);
+                th.Start();
+            }
+
+            // 每个请求自身有 timeoutMs 上限；这里再给 3s 余量收尾，避免异常路径把检查线程挂死
+            int deadline = timeoutMs + 3000;
+            for (int i = 0; i < ths.Count; i++)
+            {
+                try { ths[i].Join(deadline); }
+                catch (Exception __ex) { Note.Swallow(__ex); }
+            }
         }
 
         // ------------------------------------------------------------------
