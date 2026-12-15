@@ -11,9 +11,11 @@
 
 [下载](#下载) · [特性](#特性) · [快速开始](#快速开始) · [从源码构建](#从源码构建) · [数据与日志](#数据与日志) · [许可](#依赖与许可)
 
+<img src="docs/screenshots/main-window.png" width="720" alt="REm3u8-GUI 主界面：左侧任务队列，右侧链接输入、参数设置与下载日志">
+
 </div>
 
-REm3u8-GUI 是 [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) 的 Windows 图形前端。产物是一个 `REM-GUI.exe`：下载引擎与 FFmpeg 已编进程序内部，首次启动自动释放到程序目录，不需要安装包、不需要 .NET SDK、不需要另外下载任何附件。
+REm3u8-GUI 是 [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) 的 Windows 图形前端，一个不折腾命令行的 **m3u8 / HLS / MPD 视频下载器 GUI**。产物是一个 `REM-GUI.exe`：下载引擎与 FFmpeg 已编进程序内部，首次启动自动释放到程序目录，不需要安装包、不需要 .NET SDK、不需要另外下载任何附件。
 
 
 ## 特性
@@ -98,6 +100,14 @@ REm3u8-GUI 是 [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) 的 Windows
 需要解密的资源，打开「高级设置」→ 解密区填 KEY 与 IV。加密方式固定为 AES-128，不用选引擎、不用额外程序。
 
 首次启动时程序会把内嵌的 N_m3u8DL-RE 与 FFmpeg 释放到 `REM-GUI.exe` 所在目录（该目录不可写时退到 `%LOCALAPPDATA%\REM-GUI\tools`），所以首次启动会比之后慢一点。
+
+## 杀软误报说明
+
+程序是自编译、未做代码签名的 WinForms exe，360 / 火绒 / Windows Defender 对这类小众工具常按启发式直接判为可疑，属于误报。碰到时：
+
+- 先校验文件：v3.2.1 的 SHA256 是 `2C3D5C9CA9ECE2F9C806C2D61D808F002762CBE34982AFE08D44B9E52DA6686E`，每个 Release 说明里都附了对应哈希，对不上就别用。
+- 确认无误后在杀软里加白名单即可正常使用。程序不向任何第三方上传数据，网络请求只发往你粘贴的媒体地址和 GitHub（仅用于查更新）。
+- 信不过成品可以不下载 exe：源码、构建脚本、测试脚本全在仓库里，跑一遍 `build_csharp.ps1` 能复现出同一个程序。
 
 ## 环境要求
 
