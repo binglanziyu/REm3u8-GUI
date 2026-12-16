@@ -1,0 +1,5 @@
+cmd: gh release view v3.2.2 --json body 与 CHANGELOG ## [3.2.2] 条目对照
+out: body 正文 = CHANGELOG 3.2.2 段落原文（引言 + ### 修复 5 条 bullet），中文无乱码，长度 589
+out: 追加「### 文件校验」：25,511,424 字节 / SHA256 86970429F8BB718EF4B7A579BDC5C8E006650B97AA58F1832DEABCC75936EFF2
+out: C-15 未清零登记：scan_catch 无痕 catch 0（基线 14，见 03\C-15-scan-catch.txt），本版无新增无痕 catch
+verdict: PASS - 说明与 CHANGELOG 同源，含未清零项登记

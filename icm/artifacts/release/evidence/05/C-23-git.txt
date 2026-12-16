@@ -1,0 +1,7 @@
+cmd: git log --oneline -1 / git rev-parse HEAD / git rev-list -n 1 v3.2.2 / git ls-remote origin refs/heads/main
+out: ca0bbef release: v3.2.2
+out: HEAD = ca0bbef902411f37bd4050df7e02dce40b788a95
+out: tag v3.2.2 = ca0bbef902411f37bd4050df7e02dce40b788a95（与 HEAD 相同）
+out: origin/main = ca0bbef902411f37bd4050df7e02dce40b788a95（已推送）
+out: git status --porcelain 为空；远端 refs/tags/v3.2.2 与 v3.2.2^{} 均已存在
+verdict: PASS - HEAD 为 release: v3.2.2，tag 指向 HEAD，origin/main 同步

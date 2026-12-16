@@ -1,0 +1,5 @@
+cmd: gh release view v3.2.2 --json assets,publishedAt,isDraft
+out: assetCount=1
+out: asset=REM-GUI.exe size=25511424 state=uploaded digest=sha256:86970429f8bb7...
+out: draft=False  publishedAt=2026-12-16T04:02:33Z
+verdict: PASS - 附件仅 REM-GUI.exe 一个，大小与本地 dist 产物一致
