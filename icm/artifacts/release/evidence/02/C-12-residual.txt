@@ -1,0 +1,3 @@
+cmd: Test-Path dist\update.json
+out: False
+verdict: PASS - 鏃犳畫鐣欙紝涓嶄細瑕嗙洊鍐呭祵娓呭崟

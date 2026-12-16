@@ -1,0 +1,3 @@
+cmd: Get-Process REM-GUI ; Test-Path $env:TEMP\rem_gui_e2e_out
+out: 鏋勫缓鍓嶈繘绋嬫暟=0锛堝凡 Stop-Process 娓呯┖锛夛紱e2e 鏃т骇鐗╃洰褰曞瓨鍦?True
+verdict: PASS(杩涚▼) / WARN(e2e 鏃х洰褰?锛歟2e 鑷韩浼氶噸寤鸿緭鍑虹洰褰曪紝鏈疆 3.2.2 e2e 缁撴灉 stream_110k_48k_416x234 涓嬭浇瀹屾垚涓?done=True

@@ -1,0 +1,3 @@
+cmd: Get-ChildItem dist\*.exe
+out: ffmpeg.exe=10.91MB / N_m3u8DL-RE.exe=12.67MB
+verdict: PASS - 涓ゅ伐鍏峰潎鍦?dist 椤跺眰涓?>10MB

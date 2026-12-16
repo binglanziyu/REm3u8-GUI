@@ -304,11 +304,10 @@ namespace Rem.UI
                 fgRestartCount++;
                 ObsRestart(obsFgId, "前台自动重启（补片续跑）");
                 fgNextRestartAt = DateTime.Now.AddMilliseconds(BgRestartBackoffMs * fgRestartCount);
-                // 名字框为空时补回上次的实际文件名：否则续跑会算出一个新名字，另存成另一个文件
-                if (lastName.Length > 0 && txtName.Text.Trim().Length == 0) txtName.Text = lastName;
-                // 标记「这是自动重启」：BeginRun 里据此不清零重启计数，用户手动起跑才清零
+                // P0-7：起跑后名字框已经腾空，不能再靠「补进输入框」把上次的名字带给续跑
+                //（那会顺手污染用户为下一条输入的名字）。改成显式透传上次的实际落盘名。
                 fgRestarting = true;
-                BeginRun(null, lastUrl, lastDir, lastExe, lastFF, lastTmp);
+                BeginRun(null, lastUrl, lastDir, lastExe, lastFF, lastTmp, lastName);
                 return runner != null;
             }
             catch (Exception ex)

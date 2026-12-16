@@ -1,0 +1,3 @@
+cmd: git status --porcelain (11 modified, 0 untracked)
+out: 5 files MainForm.*.cs + Program.cs + AssemblyInfo.cs + app.manifest + update.json + CHANGELOG.md
+verdict: PASS - each change traces to this version's fix set

@@ -1,0 +1,4 @@
+cmd: powershell -ExecutionPolicy Bypass -File REM-GUI-src\tools\scan_catch.ps1
+out: catch 关键字 341   独立扫描块 323   无痕 catch 0
+out: 检查通过：没有无痕 catch。  CATCH=0
+verdict: PASS - 无痕 catch 已清零(基线 14)

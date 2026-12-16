@@ -1,0 +1,3 @@
+cmd: build_csharp.ps1 -CheckRefs
+out: 瀛楁鎬绘暟 30 / 鍏ㄩ儴瀛楁鍧囨湁寮曠敤 / REFS=0
+verdict: N/A(鏉′欢鏈Е鍙戯紝鏈疆鏈敼 AppConfig 瀛楁) 闄勫甫璺戦€氾紝鏃犳瀛楁

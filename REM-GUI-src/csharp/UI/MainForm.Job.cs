@@ -75,6 +75,8 @@ namespace Rem.UI
                 btnStart.Enabled = true;
                 // 预检被取消：队列里这一条不能继续挂在「运行中」，否则整队会卡死不再推进
                 MarkCurrentStopped();
+                // P0-7：预检取消 = 这条没起跑，把起跑时腾空的链接/名字放回输入框（只填空框）
+                RestoreComposer(preUrl, currentItem == null ? "" : currentItem.Name);
                 log.Warn(">> 已取消预检");
                 SetStatus("已取消预检", Theme.Orange);
                 return;
@@ -99,7 +101,9 @@ namespace Rem.UI
             }
             if (lastUrl.Length > 0 && lastExe.Length > 0 && File.Exists(lastExe))
             {
-                BeginRun(null, lastUrl, lastDir, lastExe, lastFF, lastTmp);
+                // P0-7 连带：起跑即腾空后 txtName 可能已清空，这里必须显式带上上次任务名，
+                // 否则 runName 回落成空串，续传目录会被判成「非本任务所有」而退化为从头下载
+                BeginRun(null, lastUrl, lastDir, lastExe, lastFF, lastTmp, lastName);
                 return;
             }
             SetStatus("没有可继续的任务", Theme.Orange);

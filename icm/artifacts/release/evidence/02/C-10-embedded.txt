@@ -1,0 +1,4 @@
+cmd: [Reflection.Assembly]::LoadFile(dist\REM-GUI.exe).GetManifestResourceNames()
+out: 璧勬簮鎬绘暟 5
+out: 鍛戒腑 -> app.ico | N_m3u8DL-RE.exe | ffmpeg.exe | update.json | sponsor_wechat.png
+verdict: PASS - 鍥涜祫婧?+ app.ico 榻愬叏

@@ -1,0 +1,33 @@
+cmd: update.json.notes / CHANGELOG 椤?14 琛?/ README 鐗堟湰涓?out: notes = 并发身份与输入框修复：起跑改用入队锁定的任务名，不再被输入框内容带偏；起跑即腾空链接与名称栏，队列推进不再顶掉下一条输入
+out: CHANGELOG 椤舵潯:
+# 更新日志
+
+本文件记录 REM-GUI 各版本的可见变化。格式参考 Keep a Changelog，版本号遵循语义化版本。
+
+下载与二进制文件见 [Releases](https://github.com/binglanziyu/REm3u8-GUI/releases)。
+
+## [3.2.2] - 2026-12-16
+
+本版修并发任务的身份与输入框边界：两条任务一起下时不再抢同一个名字，起跑也不再顶掉用户正在输入的下一条。
+
+### 修复
+
+- 并发 2 条以上任务时左侧列表出现两行同名：起跑身份改为使用入队时锁定的任务名，不再读取输入框当前内容（预检十余秒期间为用户输入下一条改名会串到先起跑这条）。
+- `--save-name` 与 `.parts` 归属随任务名一起被带偏的问题同步消失，同名误判导致的「退回队列不推进」不再出现。
+out: README:
+L7: ![Version](https://img.shields.io/badge/version-3.2.1-2ea043?style=flat-square)
+L79: | v3.2.1 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.1/REM-GUI.exe) | 24.33 MB | 并发与收尾加固（关窗不再漏停并行任务、停止状态按引擎真实退出判定、进程退出瞬间的日志尾巴不再丢行；全仓并发审查修复 P0×5 / P1×10 / P2×10 / P3×6） |
+L80: | v3.2.0 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.0/REM-GUI.exe) | 24.29 MB | 新增多任务并行下载（并行任务同样具备自动补片）；暂停/继续/取消移入任务右键菜单；点击任务查看详细报错；底部暂停按钮移除 |
+L88: - 直链（复制到下载工具即可）：`https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.1/REM-GUI.exe`
+verdict: WARN - update.json notes 涓?CHANGELOG 3.2.2 鏉＄洰宸插氨浣嶏紱README 鐗堟湰琛ㄤ粛涓?3.2.1锛岀暀寰?05-ship 闃舵鍚屾锛堟湰杞浜?dist锛?"@
+
+# ---- 02-build ----
+ = Get-Item "F:\1gui\REM-GUI\dist\REM-GUI.exe"
+ = [math]::Round(.Length/1MB,2)
+W '02\C-08-build.txt' @"
+cmd: powershell -ExecutionPolicy Bypass -File REM-GUI-src\build_csharp.ps1
+out: 鐗堟湰鍚屾(Program.Version=3.2.2) -> AssemblyInfo 3.2.2.0 / app.manifest 3.2.2.0 / update.json 3.2.2 / UpdateChecker 3.2.2
+out: 婧愮爜 53 涓?/ 鍐呭祵 wechat.png 233,666 B / 鍐呭祵 N_m3u8DL-RE.exe 12.67MB + ffmpeg.exe 10.91MB / 娓呭崟 update.json 650 B
+out: == 瀹屾垚 ==  F:\1gui\REM-GUI\dist\REM-GUI.exe  24.33 MB  鐢ㄦ椂 1.1 s
+out: BUILD_EXIT=0
+verdict: PASS

@@ -1,0 +1,4 @@
+cmd: build_csharp.ps1 -CheckOnly
+out: 妫€鏌ラ€氳繃锛堜骇鐗╁啓鍏ヤ复鏃剁洰褰?rem_gui_check_2f18cd867db04d02a3ed1a50877b27e2锛岄殢鍚庢竻鐞嗭級
+out: CHECK=0 / 婧愮爜娈嬬暀 *.dll 鏁?0
+verdict: PASS

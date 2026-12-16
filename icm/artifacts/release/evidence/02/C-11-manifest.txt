@@ -1,0 +1,3 @@
+cmd: 璇诲彇鍐呭祵 update.json
+out: 鍚?"engine"=True / 鍚?"self"=True / version=3.2.2 / 闀垮害 527 瀛楃
+verdict: PASS - 鍙屾鍙

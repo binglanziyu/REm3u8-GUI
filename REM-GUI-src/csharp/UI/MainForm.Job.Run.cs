@@ -164,6 +164,8 @@ namespace Rem.UI
                 SetStatus("预检未通过", Theme.Red);
                 state = RunState.Idle;
                 btnStart.Enabled = true;
+                // P0-7：没真正起跑（预检没过），把起跑时腾空的链接/名字放回输入框
+                RestoreComposer(preUrl, currentItem == null ? "" : currentItem.Name);
                 return;
             }
 
@@ -177,6 +179,8 @@ namespace Rem.UI
                         SetStatus("已取消");
                         state = RunState.Idle;
                         btnStart.Enabled = true;
+                        // P0-7：用户放弃选清晰度 = 这条没起跑，链接/名字回填，别让人再贴一次
+                        RestoreComposer(preUrl, currentItem == null ? "" : currentItem.Name);
                         return;
                     }
                     if (f.AutoBest)
@@ -211,6 +215,17 @@ namespace Rem.UI
 
         private void BeginRun(PrecheckResult pre, string url, string dir, string exe, string ff, string resumeTmp)
         {
+            BeginRun(pre, url, dir, exe, ff, resumeTmp, "");
+        }
+
+        /// <summary>
+        /// 起跑主体。nameOverride 非空时优先用它当本次任务身份——
+        /// 拖入 resume 文件那条链路的任务名来自续传文件本身，既不是队列项、也不该读输入框，
+        /// 否则上一次停下的队列项（currentItem 不会被 Stop 清掉）会把名字串到这次续传上，
+        /// 顺带让 --tmp-dir 的归属校验判成“不属于本任务”而退化成从头下载。
+        /// </summary>
+        private void BeginRun(PrecheckResult pre, string url, string dir, string exe, string ff, string resumeTmp, string nameOverride)
+        {
             try
             {
                 // P1-9：用户手动起跑视为新一轮自救——清零自动重启计数与退避时间；
@@ -228,7 +243,18 @@ namespace Rem.UI
                 // P0-1 根治：落盘身份（.parts 目录 / resume 文件 / 撞名判定）统一带任务 Id 后缀
                 string taskId = currentItem == null || string.IsNullOrEmpty(currentItem.Id)
                     ? Guid.NewGuid().ToString("N") : currentItem.Id;
-                BuiltArgs args = ArgBuilder.Build(snap, url, dir, txtName.Text, exe, ff, reLog, resumeTmp, "",
+                // P0-6 根治：起跑身份只能用「入队时锁定的任务名」，绝不能再读 txtName.Text。
+                // 预检本身要十几秒（清单 15s 超时 + 首尾分片探测），这段时间用户已经在为下一条任务改名，
+                // 一旦拿输入框此刻的内容当本条任务名，先起跑的这条就会被改成后一条的名字：
+                // 两条并发时列表两行显示同一个名字（看起来像 1、2 行叠在一起），
+                // 落盘名 / --save-name / 续传文件 / currentItem.Name 一起被带偏，同名还会被 OutputBusy 挡在队列里。
+                // 后台槽（StartBg）一直用的是 it.Name，这里改成同一口径；只有没有队列身份时才回落到输入框。
+                string runName = !string.IsNullOrEmpty(nameOverride)
+                    ? nameOverride
+                    : (currentItem != null && !string.IsNullOrEmpty(currentItem.Name)
+                        ? currentItem.Name
+                        : txtName.Text);
+                BuiltArgs args = ArgBuilder.Build(snap, url, dir, runName, exe, ff, reLog, resumeTmp, "",
                                                   taskId, MaxParallel);
                 currentArgs = args;
                 // P1-1：resume / 上层传进来的临时目录若不归本任务所有，Build 已丢掉它并重建 .parts\<名字>。
@@ -251,7 +277,9 @@ namespace Rem.UI
                 lastTmp = args.TmpDir;
                 lastReLog = reLog;
 
-                // 引擎按最终产物名落盘：队列里的名字要以它为准，双击打开才不会找不到文件
+                // 引擎按最终产物名落盘：队列里的名字要以它为准，双击打开才不会找不到文件。
+                // 这里的来源已经是上面锁定的 runName（入队名字经 ResolveName / UniqueName 补号），
+                // 不再是输入框内容，所以回写只会把“实际落盘名”同步到列表，不会把用户为下一条输入的名字盖到本条上。
                 if (currentItem != null)
                 {
                     currentItem.Name = args.SaveName;
@@ -267,6 +295,8 @@ namespace Rem.UI
                     btnStart.Enabled = true;
                     SetStatus("引擎启动失败", Theme.Red);
                     FailItem(currentItem, "引擎启动失败");
+                    // P0-7：引擎没起来就是没起跑，链接与落盘名回填输入框，用户可以直接重试
+                    RestoreComposer(url, args.SaveName);
                     return;
                 }
 
@@ -300,6 +330,8 @@ namespace Rem.UI
                 btnStart.Enabled = true;
                 SetStatus("启动失败", Theme.Red);
                 FailItem(currentItem, "启动失败：" + ex.Message);
+                // P0-7：起跑半途抛出同样算没起跑，链接回填（名字在异常路径上不可信，只回填链接）
+                RestoreComposer(url, "");
             }
         }
     }

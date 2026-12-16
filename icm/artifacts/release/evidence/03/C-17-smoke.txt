@@ -1,0 +1,6 @@
+cmd: tools\smoke_test.ps1
+out: 绐楀彛鍙_ms=201 / WorkingSet 60.1MB / Private 53.1MB / 绌洪棽CPU 0ms姣忕 / DPI鎰熺煡=2 / 绐楀彛 510x761 / 鎴浘 True
+out: exe鐩綍_鍓?= logs, .gitkeep, ffmpeg.exe, N_m3u8DL-RE.exe, REM-GUI.exe
+out: exe鐩綍_鍚?= logs, .gitkeep, ffmpeg.exe, N_m3u8DL-RE.exe, REM-GUI.exe
+out: SMOKE_EXIT=0
+verdict: PASS - 鍓嶅悗涓€鑷淬€丏PI=2銆佸惎鍔?201ms锛涚獥鍙ｅ 510 涓庡熀绾?752 涓嶅悓锛屽睘鐢ㄦ埛涓婃绐楀彛瀹藉害璁板繂锛岄潪鍥炲綊

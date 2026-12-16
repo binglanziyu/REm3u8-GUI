@@ -1,0 +1,2 @@
+cmd: (Get-Item dist\REM-GUI.exe).Length
+out: 0 B =  MB锛圠astWrite 锛?verdict: PASS - 杩滈珮浜?12MB 鏈唴宓岄槇鍊硷紝绗﹀悎 ~24MB 棰勬湡

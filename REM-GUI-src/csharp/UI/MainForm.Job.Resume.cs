@@ -116,10 +116,11 @@ namespace Rem.UI
                     log.Dim(">> 续传将沿用原临时目录，文件名保持不变");
                 }
                 string ff = AppPaths.FindTool(AppPaths.FFmpegName);
-                Directory.CreateDirectory(txtDir.Text.Trim());
+                // P0-7：目录取本次解析出来的 dir，不再回读 txtDir——起跑链路一律不吃输入框的现况
+                Directory.CreateDirectory(dir.Length > 0 ? dir : txtDir.Text.Trim());
                 // 不再直接 BeginRun：resume 里存的是上次抓到的地址，token 可能早已过期，
                 // 闷头续传要白跑 10 次重试（实测 15 秒）才报错。先 HEAD 探一次再决定
-                ProbeResumeUrlThenRun(url, dir, exe, ff, tmp);
+                ProbeResumeUrlThenRun(url, dir, exe, ff, tmp, name);
             }
             catch (Exception ex)
             {
@@ -131,7 +132,7 @@ namespace Rem.UI
         /// 续传前的链接探活：HEAD 一次原地址，403/401 就地中止续传。
         /// 必须放在后台线程——网络请求在 UI 线程会卡住窗口（最长 8 秒）。
         /// </summary>
-        private void ProbeResumeUrlThenRun(string url, string dir, string exe, string ff, string tmp)
+        private void ProbeResumeUrlThenRun(string url, string dir, string exe, string ff, string tmp, string name)
         {
             resumeProbing = true;
             resumeProbeSeq++;
@@ -148,7 +149,7 @@ namespace Rem.UI
                 catch (Exception __ex) { Note.Swallow(__ex); st = 0; }
                 try
                 {
-                    BeginInvoke(new Action(delegate { OnResumeProbeDone(url, dir, exe, ff, tmp, st, mySeq); }));
+                    BeginInvoke(new Action(delegate { OnResumeProbeDone(url, dir, exe, ff, tmp, name, st, mySeq); }));
                 }
                 catch (Exception __ex2) { Note.Swallow(__ex2); }
             });
@@ -178,7 +179,7 @@ namespace Rem.UI
         }
 
         /// <summary>探活结果回到 UI 线程再落地：只有这里会真正发起续传或中止。</summary>
-        private void OnResumeProbeDone(string url, string dir, string exe, string ff, string tmp, int status, int seq)
+        private void OnResumeProbeDone(string url, string dir, string exe, string ff, string tmp, string name, int status, int seq)
         {
             // 看门狗已经判定超时、或用户又重新发起了一轮探活：这次结果过期了，不能再改状态
             if (seq != resumeProbeSeq)
@@ -207,7 +208,7 @@ namespace Rem.UI
             else log.Dim(">> 续传链接未能探活（网络异常或无响应），仍按原链接尝试续传");
             try
             {
-                BeginRun(null, url, dir, exe, ff, tmp);
+                BeginRun(null, url, dir, exe, ff, tmp, name);
             }
             catch (Exception ex)
             {

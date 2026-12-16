@@ -1,0 +1,3 @@
+cmd: compare exe FileVersion / update.json / embedded manifest / README / CHANGELOG
+out: exe=3.2.2  update.json=3.2.2  embedded=3.2.2  CHANGELOG top=3.2.2  README=3.2.1
+verdict: 4 of 5 synced; README left to 05-ship (no Release this round)

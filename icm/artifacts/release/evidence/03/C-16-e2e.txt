@@ -1,0 +1,7 @@
+cmd: powershell -ExecutionPolicy Bypass -File REM-GUI-src\tools\e2e_test.ps1
+out: E2E结果：完成 stream_110k_48k_416x234，耗时 00:23，累计成功 1/0，失败 0；大小 9095.1 KB
+out: done=True  logRendered=True
+out: 进度读数 8 种：0/0--、0/?--% 、3/51 5.9%、17/51 33.3%、41/51 80.4%、49/51 96.1%、50/51 98.0%、51/51 100.0% 共 11.61 MB
+out: 日志末：REM-GUI 3.2.2 (C# WinForms / .NET Framework 4.8)；任务从 test-streams.mux.dev 下载到 %TEMP%\rem_gui_e2e_out
+out: E2E_EXIT=0
+verdict: PASS - done/logRendered 双 True

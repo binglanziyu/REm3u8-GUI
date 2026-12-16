@@ -1,0 +1,3 @@
+cmd: Select-String Program.cs 'public const string Version'
+out: 鍛戒腑 1 琛?-> public const string Version = "3.2.2";
+verdict: PASS - 鐪熸簮鍞竴

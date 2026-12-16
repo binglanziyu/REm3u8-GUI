@@ -1,0 +1,6 @@
+cmd: grep AssemblyInfo / app.manifest / update.json / UpdateChecker.cs
+out: AssemblyInfo: [assembly: AssemblyVersion("3.2.2.0")] ; [assembly: AssemblyFileVersion("3.2.2.0")]
+out: manifest: <assemblyIdentity version="3.2.2.0" name="REM-GUI.app" /> <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+out: update.json version: 3.2.2
+out: UpdateChecker: "\"version\":\"3.2.2\"," +
+verdict: PASS - 鍥涘 = 3.2.2(.0)

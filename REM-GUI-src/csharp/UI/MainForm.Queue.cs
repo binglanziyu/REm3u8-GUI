@@ -726,9 +726,14 @@ namespace Rem.UI
             lastName = "";
             lastTmp = "";
 
-            txtUrl.Text = it.Url;
-            txtDir.Text = dir;
-            txtName.Text = it.Name;
+            // P0-7 起跑即腾空：本条任务的落盘参数已全部锁定（it.Url / it.Dir / claimName），
+            // 输入框不再跟着队列项走——旧实现无条件把 txtUrl/txtDir/txtName 灌回输入框，
+            // 队列往前推一拍就把用户正在为「下一条」粘贴的链接顶掉。
+            // 现在只清「内容就是本条参数」的那几栏，用户立刻能输入下一条；目录框保留不动
+            // （下一条大概率还用同一个目录，EnqueueJob 计算目录也是取它）。
+            // 注意：链接为空 / 引擎缺失 / 目录不可写 / 同名退回队列这几条都在上面就返回了，
+            // 走不到这里，输入框一点没动，用户粘贴的内容也不会丢。
+            ClearComposerForRun(it.Url, it.Name);
 
             it.State = JobState.Running;
             it.Pct = 0;
@@ -764,6 +769,41 @@ namespace Rem.UI
             {
                 BeginRun(null, it.Url, dir, exe, ff, "");
             }
+        }
+
+        /// <summary>
+        /// P0-7：起跑时腾空输入框。只清「内容就是本条参数」的那一栏——
+        /// 队列里排在后面的项起跑时，用户可能已经在为下一条敲链接或名字（B），
+        /// 那部分绝不能动，否则等于把「起跑顶掉用户输入」换个形态再来一遍。
+        /// 名称栏只在输入框内容与队列项名字一致时才清，用户自拟的新名字不会被误删。
+        /// </summary>
+        private void ClearComposerForRun(string url, string name)
+        {
+            string wantUrl = Safe.UrlFirst(url == null ? "" : url);
+            string curUrl = Safe.UrlFirst(txtUrl.Text);
+            if (wantUrl.Length > 0 && curUrl.Length > 0 &&
+                string.Equals(curUrl, wantUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                txtUrl.Text = "";
+            }
+            string wantName = name == null ? "" : name.Trim();
+            if (wantName.Length > 0 &&
+                string.Equals(txtName.Text.Trim(), wantName, StringComparison.OrdinalIgnoreCase))
+            {
+                txtName.Text = "";
+            }
+        }
+
+        /// <summary>
+        /// P0-7：未真正起跑的路径（预检未通过 / 预检取消 / 选清晰度取消 / 引擎启动失败）
+        /// 把腾空掉的链接与名字原样放回输入框，用户已粘贴的内容不丢。
+        /// 只填空框：用户已经重新粘了新任务时绝不覆盖。
+        /// </summary>
+        private void RestoreComposer(string url, string name)
+        {
+            if (!string.IsNullOrEmpty(url) && txtUrl.Text.Trim().Length == 0) txtUrl.Text = url;
+            string n = name == null ? "" : name.Trim();
+            if (n.Length > 0 && txtName.Text.Trim().Length == 0) txtName.Text = n;
         }
 
         private void FailItem(JobItem it, string reason)

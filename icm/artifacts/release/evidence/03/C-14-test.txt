@@ -1,0 +1,14 @@
+cmd: build_csharp.ps1 -Test
+out: pass=374  fail=0 ; ALL PASS ; TEST=0
+verdict: PASS - 鍩虹嚎 361锛屾湰杞?+13 涓烘柊澧炲苟鍙戣韩浠界敤渚?"@
+
+W '03\C-15-scan-catch.txt' @"
+cmd: tools\scan_catch.ps1
+out: catch 鍏抽敭瀛?341 / 鐙珛鎵弿鍧?323 / 鏃犵棔 catch 0 ; 妫€鏌ラ€氳繃 ; CATCH=0
+verdict: PASS - 鏃犵棔 catch 宸叉竻闆讹紙鍩虹嚎 14锛?"@
+
+W '03\C-16-e2e.txt' @"
+cmd: tools\e2e_test.ps1
+out: E2E缁撴灉锛氬畬鎴?stream_110k_48k_416x234锛岃€楁椂 00:23锛岀疮璁℃垚鍔?1/0锛屽け璐?0锛屽ぇ灏?9095.1 KB
+out: done=True  logRendered=True ; E2E_EXIT=0
+out: 杩涘害璇绘暟 8 绉嶏紙0/0--銆?/?--%銆?/51 5.9%銆?7/51 33.3%銆?1/51 80.4%銆?9/51 96.1%銆?0/51 98.0%銆?1/51 100.0%路鍏?11.61 MB锛?verdict: PASS

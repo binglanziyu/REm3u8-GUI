@@ -1,0 +1,29 @@
+cmd: 读取 dist\logs\diag.log 与 %LOCALAPPDATA%\REM-GUI\logs\diag.log 尾部 25 行
+out: ERROR/FATAL 命中行数 = 0
+== F:\1gui\REM-GUI\dist\logs\diag.log ==
+2026-12-16 09:53:04.425 [JobStore.Save] 任务队列已落盘：0 条 → C:\Users\Dreamer\AppData\Local\REM-GUI\jobs.json
+2026-12-16 09:53:05.281 [JobLedger] 任务开口 前台 id=ef368cdee0d9422c96b8961f8c7401f9 名称=stream_110k_48k_416x234.m3u8 起 09:53:05.281
+2026-12-16 09:53:05.731 [JobStore.Save] 任务队列已落盘：1 条 → C:\Users\Dreamer\AppData\Local\REM-GUI\jobs.json
+2026-12-16 09:53:05.740 [UpdateSelf] 主程序更新：线上最新 3.2.1，当前 3.2.2
+2026-12-16 09:53:07.616 [Program] [http] HEAD https://test-streams.mux.dev/test_001/stream_110k_48k_416x234_000.ts -> raw=206 normalized=200 (206 说明服务端支持 Range，已按 200 归一给上层)
+2026-12-16 09:53:08.383 [Program] [http] HEAD https://test-streams.mux.dev/test_001/stream_110k_48k_416x234_050.ts -> raw=206 normalized=200 (206 说明服务端支持 Range，已按 200 归一给上层)
+2026-12-16 09:53:08.508 [JobRunner.Start] 引擎进程已启动 pid=23976 exe=N_m3u8DL-RE.exe 工作目录=C:\Users\Dreamer\AppData\Local\Temp\rem_gui_e2e_out
+2026-12-16 09:53:08.563 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 19 处的字节 [CA] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:08.567 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 19 处的字节 [BC] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:09.329 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 19 处的字节 [C4] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:09.332 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 21 处的字节 [B3] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:09.333 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 19 处的字节 [D2] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:09.333 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 71 处的字节 [D2] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:09.335 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 73 处的字节 [B3] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:31.786 [Program] [swallow] Enc.Utf8Line :: DecoderFallbackException: 无法将位于索引 19 处的字节 [B1] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:31.788 [JobRunner.Push] 超长行（18995 字符）已按语义边界拆成 3 段入日志
+2026-12-16 09:53:31.952 [Progress] 进度收口 51/51   100.0%   ·   共 11.61 MB
+2026-12-16 09:53:31.958 [JobLedger] 任务收口 前台 id=ef368cdee0d9422c96b8961f8c7401f9 名称=stream_110k_48k_416x234.m3u8 结果=完成 退出码=0 耗时=26.7s 丢行=0 重启=0 起 09:53:05.281 止 09:53:31.958
+2026-12-16 09:53:31.961 [JobLedger] --- 并发对账（任务收口）账本 1 条：进行中 0 / 已收口 1；累计丢行 0；累计自动重启 0；无未闭合条目 ---
+2026-12-16 09:53:32.001 [JobStore.Save] 任务队列已落盘：1 条 → C:\Users\Dreamer\AppData\Local\REM-GUI\jobs.json
+2026-12-16 09:53:46.956 [UpdateManifest] 更新清单来源：内嵌资源 update.json
+2026-12-16 09:53:46.971 [Startup] 冷启动 156 ms
+2026-12-16 09:53:47.547 [Program] [swallow] Enc.TryUtf8Dec :: DecoderFallbackException: 无法将位于索引 -1 处的字节 [C8] 由指定的代码页转换为 Unicode。
+2026-12-16 09:53:47.549 [JobStore.Save] 任务队列已落盘：1 条 → C:\Users\Dreamer\AppData\Local\REM-GUI\jobs.json
+2026-12-16 09:53:48.366 [UpdateSelf] 主程序更新：线上最新 3.2.1，当前 3.2.2
+verdict: PASS - 3.2.2 启动无新增 ERROR/FATAL
