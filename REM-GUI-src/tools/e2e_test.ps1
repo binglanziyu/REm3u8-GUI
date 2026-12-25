@@ -114,7 +114,8 @@ Get-Process -Name 'REM-GUI' -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 
 # --- 配置：下载目录固定到测试目录，避免污染用户目录 ---
-$cfgDir = Join-Path $env:LOCALAPPDATA 'REM-GUI'
+# 程序的数据目录 = exe 同目录下的 data\（v3.2.4 起，不再用 %LOCALAPPDATA%\REM-GUI）
+$cfgDir = Join-Path (Split-Path -Parent $Exe) 'data'
 if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
 $cfgPath = Join-Path $cfgDir 'config.json'

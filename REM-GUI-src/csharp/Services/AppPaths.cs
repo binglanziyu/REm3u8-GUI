@@ -32,9 +32,18 @@ namespace Rem.Services
             AppDir = Path.GetDirectoryName(ExePath);
             if (string.IsNullOrEmpty(AppDir)) AppDir = Environment.CurrentDirectory;
 
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (string.IsNullOrEmpty(local)) local = Path.Combine(AppDir, "data");
-            DataDir = Path.Combine(local, "REM-GUI");
+            // 数据目录跟程序走：配置 / 队列 / 引擎 / 工具全部落在程序目录下的 data\，
+            // 不再往 %LOCALAPPDATA% 里新建 REM-GUI 目录。
+            // 只有程序目录确实不可写（只读介质、受保护目录）才退回 %LOCALAPPDATA%。
+            string dataHome = Path.Combine(AppDir, "data");
+            if (!TryCreate(dataHome))
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrEmpty(local)) local = AppDir;
+                dataHome = Path.Combine(local, "REM-GUI");
+                TryCreate(dataHome);
+            }
+            DataDir = dataHome;
             // 日志放程序目录下的 logs：程序搬到哪，日志就跟到哪，不让同一个程序的产物散在两处
             LogDir = Path.Combine(AppDir, "logs");
             EngineDir = Path.Combine(DataDir, "engine");

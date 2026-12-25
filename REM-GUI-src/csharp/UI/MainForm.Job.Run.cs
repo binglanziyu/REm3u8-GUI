@@ -51,9 +51,15 @@ namespace Rem.UI
                 dir = DefaultSaveDir();
                 txtDir.Text = dir;
             }
+            if (!Directory.Exists(dir))
+            {
+                // 程序不代建目录：路径是用户给的，缺了就明说，不在磁盘上悄悄留空文件夹
+                log.Err("保存目录不存在：" + dir + " —— 请先建好目录，或点「浏览」重新选择");
+                SetStatus("保存目录不存在", Theme.Red);
+                return;
+            }
             try
             {
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 // 只判“能建目录”不够：目录已存在但只读 / 介质满时会被放行，引擎要先把整条 HTTP 重试探完
                 // 才在写盘阶段失败，用户只看到“退出码 1”。这里做一次真实写入探针（写后立即删）。（D5）
                 string probe = Path.Combine(dir, ".rem_write_test_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");

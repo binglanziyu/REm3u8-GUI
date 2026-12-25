@@ -117,7 +117,14 @@ namespace Rem.UI
                 }
                 string ff = AppPaths.FindTool(AppPaths.FFmpegName);
                 // P0-7：目录取本次解析出来的 dir，不再回读 txtDir——起跑链路一律不吃输入框的现况
-                Directory.CreateDirectory(dir.Length > 0 ? dir : txtDir.Text.Trim());
+                // 程序不代建目录：续传目标目录不存在就当场说清楚，不在磁盘上悄悄补一个空文件夹
+                string rdir = dir.Length > 0 ? dir : txtDir.Text.Trim();
+                if (!Directory.Exists(rdir))
+                {
+                    log.Err("续传取消：保存目录不存在 " + rdir);
+                    SetStatus("保存目录不存在", Theme.Red);
+                    return;
+                }
                 // 不再直接 BeginRun：resume 里存的是上次抓到的地址，token 可能早已过期，
                 // 闷头续传要白跑 10 次重试（实测 15 秒）才报错。先 HEAD 探一次再决定
                 ProbeResumeUrlThenRun(url, dir, exe, ff, tmp, name);

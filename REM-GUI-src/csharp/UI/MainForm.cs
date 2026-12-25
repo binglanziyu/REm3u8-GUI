@@ -315,28 +315,29 @@ namespace Rem.UI
         }
 
         /// <summary>
-        /// 默认保存目录 = 软件所在目录（REM-GUI.exe 同目录），下载产物跟着程序走，
-        /// 不再默认落到「我的视频」或 %LOCALAPPDATA%。程序目录取不到时才逐级退回。
+        /// 默认保存目录 = 系统「下载」文件夹（Windows 自带那个，本机即 C:\Users\Dreamer\Downloads）。
+        /// 程序不代建任何目录：下载夹取不到才退回用户主目录，再退回程序目录。
         /// </summary>
         private string DefaultSaveDir()
         {
+            try
+            {
+                string v = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(v))
+                {
+                    string dl = Path.Combine(v, "Downloads");
+                    if (Directory.Exists(dl)) return dl;
+                    if (Directory.Exists(v)) return v;
+                }
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); }
             try
             {
                 if (!string.IsNullOrEmpty(AppPaths.AppDir) && Directory.Exists(AppPaths.AppDir))
                     return AppPaths.AppDir;
             }
             catch (Exception __ex) { Note.Swallow(__ex); }
-            try
-            {
-                string v = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                if (string.IsNullOrEmpty(v)) return AppPaths.DataDir;
-                return v;
-            }
-            catch (Exception __ex)
-            {
-                Note.Swallow(__ex);
-                return AppPaths.DataDir;
-            }
+            return AppPaths.DataDir;
         }
 
         // ========================= 引擎 =========================
@@ -372,7 +373,12 @@ namespace Rem.UI
             {
                 string dir = txtDir.Text.Trim();
                 if (dir.Length == 0) dir = DefaultSaveDir();
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                if (!Directory.Exists(dir))
+                {
+                    // 程序不代建目录：不存在的路径直接说清楚，不替用户造文件夹
+                    log.Err("目录不存在：" + dir);
+                    return;
+                }
                 // using 只为及时释放进程对象句柄：explorer 是独立进程，Dispose 不会影响它的运行
                 using (System.Diagnostics.Process p = System.Diagnostics.Process.Start("explorer.exe", dir)) { }
             }

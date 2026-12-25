@@ -692,14 +692,10 @@ namespace Rem.UI
             string ff = AppPaths.FindTool(AppPaths.FFmpegName);
             string dir = it.Dir;
             if (string.IsNullOrEmpty(dir)) dir = DefaultSaveDir();
-            try
+            if (!Directory.Exists(dir))
             {
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-            }
-            catch (Exception ex)
-            {
-                Rem.Core.Note.Swallow("Queue:创建保存目录失败", ex);
-                FailItem(it, "保存目录不可写：" + ex.Message);
+                // 程序不代建目录：用户给的路径缺了就当场退回，不在磁盘上补空文件夹
+                FailItem(it, "保存目录不存在：" + dir);
                 return;
             }
 

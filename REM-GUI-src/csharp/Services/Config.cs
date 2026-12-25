@@ -88,7 +88,7 @@ namespace Rem.Services
 
         /// <summary>3 = 二进制合并默认关闭（2 = 混流为 MP4 / 自动最高画质默认开，并清掉旧版残留的"跳过合并/仅解析"）。</summary>
         /// <summary>4 = 保存目录默认值改为软件所在目录（旧默认「我的视频\REM-GUI」一并迁走）。</summary>
-        public const int CfgRevCurrent = 4;
+        public const int CfgRevCurrent = 5;
 
         /// <summary>限速上限：M/s 整数最多 3 位。</summary>
         public const double SpeedMaxMB = 999.999;
@@ -327,6 +327,14 @@ namespace Rem.Services
                     if (IsLegacyDefaultSaveDir(c.SaveDir)) c.SaveDir = "";
                     c.CfgRev = 4;
                 }
+                if (c.CfgRev < 5)
+                {
+                    // 保存目录默认值再改一次：v3.2.3 默认是「软件所在目录」，从 v3.2.4 起改成系统
+                    // 「下载」文件夹（Windows 自带那个）。同样只清空仍等于旧默认的值，用户自己
+                    // 指定的路径原样保留；程序也不再代建任何保存目录，缺目录就报错。
+                    if (IsLegacyDefaultSaveDir(c.SaveDir)) c.SaveDir = "";
+                    c.CfgRev = 5;
+                }
                 c.Clamp();
 
                 // 发生过版本迁移就立刻回盘：否则磁盘上一直是旧 cfgRev + 旧默认值，
@@ -344,17 +352,29 @@ namespace Rem.Services
             return c;
         }
 
-        /// <summary>旧版默认保存目录：&lt;我的视频&gt;\REM-GUI。用于判断用户是否从未手动改过保存目录。</summary>
+        /// <summary>
+        /// 旧版默认保存目录，用来判断用户是否从未手动改过保存目录：
+        /// v3.2.3 及更早 = 软件所在目录（下载产物跟着 exe 走）；更早版本 = &lt;我的视频&gt;\\REM-GUI。
+        /// 命中就清空，交给 UI 按新默认（系统「下载」文件夹）重算。
+        /// </summary>
         private static bool IsLegacyDefaultSaveDir(string dir)
         {
             try
             {
                 if (string.IsNullOrEmpty(dir)) return false;
+                string d = dir.Trim().TrimEnd('\\', '/');
+                if (d.Length == 0) return false;
+                string app = AppPaths.AppDir;
+                if (!string.IsNullOrEmpty(app))
+                {
+                    string a = app.Trim().TrimEnd('\\', '/');
+                    if (a.Length > 0 && string.Equals(d, a, StringComparison.OrdinalIgnoreCase)) return true;
+                }
                 string v = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
                 if (string.IsNullOrEmpty(v)) return false;
                 string legacy = Path.Combine(v, "REM-GUI");
                 return string.Equals(
-                    dir.Trim().TrimEnd('\\', '/'),
+                    d,
                     legacy.TrimEnd('\\', '/'),
                     StringComparison.OrdinalIgnoreCase);
             }

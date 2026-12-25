@@ -58,7 +58,10 @@ public static class W {
 
 if (-not (Test-Path -LiteralPath $Exe)) { throw "找不到 $Exe" }
 $exeDir = Split-Path -Parent $Exe
-$before = @(Get-ChildItem -LiteralPath $exeDir -Force | Select-Object -ExpandProperty Name)
+# 程序把运行期数据放在 exe 目录下的 data\，日志放在 logs\ —— 这两项属合法产物，
+# 其余任何新增项都说明程序往交付目录拉垃圾
+$allowNew = @('data', 'logs')
+$before = @(Get-ChildItem -LiteralPath $exeDir -Force | Where-Object { $allowNew -notcontains $_.Name } | Select-Object -ExpandProperty Name)
 
 Get-Process -Name 'REM-GUI' -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
@@ -90,7 +93,7 @@ $null = [W]::GetWindowRect($hwnd, [ref]$r)
 $w = $r.R - $r.L
 $h = $r.B - $r.T
 
-$dirAfter = @(Get-ChildItem -LiteralPath $exeDir -Force | Select-Object -ExpandProperty Name)
+$dirAfter = @(Get-ChildItem -LiteralPath $exeDir -Force | Where-Object { $allowNew -notcontains $_.Name } | Select-Object -ExpandProperty Name)
 
 # 截图
 try {
@@ -110,12 +113,13 @@ $p.Refresh()
 $cpu1 = $p.TotalProcessorTime.TotalMilliseconds
 $idleCpu = ($cpu1 - $cpu0)
 
-$diag = Join-Path $env:LOCALAPPDATA 'REM-GUI\diag.log'
+$diag = Join-Path $exeDir 'logs\diag.log'
 $diagTail = ''
 if (Test-Path -LiteralPath $diag) {
     $diagTail = (Get-Content -LiteralPath $diag -Encoding UTF8 -Tail 8) -join "`n"
 }
-$guiLogs = Join-Path $env:LOCALAPPDATA 'REM-GUI\logs'
+$guiLogs = Join-Path $exeDir 'logs'
+$dataDir = Join-Path $exeDir 'data'
 
 $result = [ordered]@{
     'exe'              = $Exe
@@ -130,7 +134,8 @@ $result = [ordered]@{
     '截图'             = $shotOk
     'exe目录_前'       = ($before -join ', ')
     'exe目录_后'       = ($dirAfter -join ', ')
-    '数据目录存在'     = (Test-Path -LiteralPath $guiLogs)
+    '数据目录存在'     = (Test-Path -LiteralPath $dataDir)
+    '日志目录存在'     = (Test-Path -LiteralPath $guiLogs)
     'diag尾部'         = $diagTail
 }
 

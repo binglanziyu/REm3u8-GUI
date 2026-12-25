@@ -8,6 +8,8 @@
 # ---------- 运行日志（含 HLS 密钥等敏感信息，绝不入库） ----------
 logs/
 dist/logs/
+# 程序运行期数据目录（config.json / jobs.json / engine / tools），v3.2.4 起落在 exe 同目录
+dist/data/
 *.log
 *.log.*
 

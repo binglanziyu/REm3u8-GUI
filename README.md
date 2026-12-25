@@ -76,6 +76,7 @@ REm3u8-GUI 是 [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) 的 Windows
 
 | 版本 | 文件 | 大小 | 形态 |
 |:--|:--|:--|:--|
+| v3.2.4 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.4/REM-GUI.exe) | 24.34 MB | 默认保存目录改为系统「下载」文件夹，数据目录搬回 exe 同目录的 `data\`；程序不再自动创建任何目录，保存目录不存在时报错提示改路径 |
 | v3.2.2 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.2/REM-GUI.exe) | 24.33 MB | 并发身份与输入框修复（起跑改用入队时锁定的任务名，不再被输入框内容带偏；起跑后腾空链接与名称栏，队列推进不再顶掉下一条输入；续传与补片显式透传任务名） |
 | v3.2.1 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.1/REM-GUI.exe) | 24.33 MB | 并发与收尾加固（关窗不再漏停并行任务、停止状态按引擎真实退出判定、进程退出瞬间的日志尾巴不再丢行；全仓并发审查修复 P0×5 / P1×10 / P2×10 / P3×6） |
 | v3.2.0 | [REM-GUI.exe](https://github.com/binglanziyu/REm3u8-GUI/releases/download/v3.2.0/REM-GUI.exe) | 24.29 MB | 新增多任务并行下载（并行任务同样具备自动补片）；暂停/继续/取消移入任务右键菜单；点击任务查看详细报错；底部暂停按钮移除 |
@@ -95,12 +96,12 @@ REm3u8-GUI 是 [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) 的 Windows
 ```text
 1. 双击 REM-GUI.exe
 2. 粘贴视频页面链接，或把 m3u8 / mpd 文件拖进窗口
-3. 选保存目录，点「开始下载」
+3. 选保存目录（默认就是系统「下载」文件夹），点「开始下载」
 ```
 
 需要解密的资源，打开「高级设置」→ 解密区填 KEY 与 IV。加密方式固定为 AES-128，不用选引擎、不用额外程序。
 
-首次启动时程序会把内嵌的 N_m3u8DL-RE 与 FFmpeg 释放到 `REM-GUI.exe` 所在目录（该目录不可写时退到 `%LOCALAPPDATA%\REM-GUI\tools`），所以首次启动会比之后慢一点。
+首次启动时程序会把内嵌的 N_m3u8DL-RE 与 FFmpeg 释放到 `REM-GUI.exe` 所在目录（该目录不可写时退到 `%LOCALAPPDATA%\REM-GUI\tools`；`data\tools\` 是首选位置），所以首次启动会比之后慢一点。
 
 ## 杀软误报说明
 
@@ -178,11 +179,14 @@ REm3u8-GUI/
 
 | 位置 | 内容 |
 |:--|:--|
-| `REM-GUI.exe` 所在目录 | `logs\re_*.log`（任务日志）、`logs\diag.log`（诊断日志）、释放出的引擎与 FFmpeg |
-| `%LOCALAPPDATA%\REM-GUI\` | `config.json`（DPAPI 加密的配置，首次改动设置时生成）、`engine\`（下载的引擎版本）、`tools\`（程序目录不可写时的兜底位置）、`drop.txt`（单实例转交的链接） |
-| 保存目录 | 成品文件、任务进行中的 `.resume.json`、以及下载期间的 `.parts\` 分片目录 |
+| `REM-GUI.exe` 所在目录 | 释放出的引擎与 FFmpeg |
+| `data\`（exe 同目录） | `config.json`（DPAPI 加密的配置，首次改动设置时生成）、`jobs.json`（任务清单）、`engine\`（下载的引擎版本）、`tools\`（引擎与 FFmpeg 的首选位置）、`drop.txt`（单实例转交的链接） |
+| `logs\`（exe 同目录） | `re_*.log`（任务日志）、`diag.log`（诊断日志） |
+| 保存目录（默认系统「下载」文件夹） | 成品文件、任务进行中的 `.resume.json`、以及下载期间的 `.parts\` 分片目录 |
 
-日志与配置不散落在系统其他位置：程序搬到哪，日志就跟到哪。
+日志、配置与任务清单不散落在系统其他位置：程序搬到哪，数据就跟到哪。程序目录不可写时，数据目录才退回 `%LOCALAPPDATA%\REM-GUI`。
+
+程序不会自动创建保存目录：路径不存在时直接报错让你改，不会在磁盘上替你补一个空文件夹。
 
 ## 实现约束
 
