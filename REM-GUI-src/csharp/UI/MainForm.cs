@@ -299,7 +299,7 @@ namespace Rem.UI
         {
             cfg.SaveDir = txtDir.Text.Trim();
             cfg.Threads = NumOf(numThreads, 16);
-            cfg.Retries = NumOf(numRetries, 3);
+            cfg.Retries = NumOf(numRetries, AppConfig.RetriesDefault);
             cfg.Timeout = NumOf(numTimeout, 15);
             cfg.SpeedMB = ClampSpeed(ParseSpeed(txtSpeed.Text));
             if (engineIndex > 0 && engineIndex < engines.Count)

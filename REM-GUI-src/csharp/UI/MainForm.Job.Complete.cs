@@ -209,8 +209,16 @@ namespace Rem.UI
                 // 横幅常驻（seconds=0）：切到别的窗口再回来，跑完这件事还在，直到点它或开始下一次任务
                 lblStatus.Font = Theme.UiBold(9.5F);
                 SetTitleState("✔ 下载完成");
+                // 第 4 项：本次发生过顶替就必须在成功路径上留痕——画面会重复，不能只报"下载完成"
+                if (patchTopUp > 0)
+                {
+                    log.Warn(">> 有损补齐：" + name + " 含 " + patchTopUp
+                             + " 片顶替（画面可能重复）——成品可播放，被顶替处的画面会重复");
+                }
                 ShowBanner("✔  下载完成",
-                    name + "   ·   " + FormatDuration(el) + "   ·   " + prog.MainText + "   ·   点此收起",
+                    name + "   ·   " + FormatDuration(el) + "   ·   " + prog.MainText
+                    + (patchTopUp > 0 ? "   ·   含 " + patchTopUp + " 片顶替（画面可能重复）" : "")
+                    + "   ·   点此收起",
                     Theme.Green, 0);
                 Native.FlashTaskbar(Handle, 4);
                 log.Diag("进度收口 " + prog.Text, "Progress");
@@ -243,12 +251,29 @@ namespace Rem.UI
 
             log.Dim(">> 累计 成功 " + jobOk + " / 失败 " + jobFail);
             log.FlushFile();
+
+            // 第 9 项：.bad 不留孤儿——无论成功还是失败，收尾都把隔离阶段留下的 *.bad 清干净，
+            // 留证只保留在日志里（数量 + 名单由 SegmentPatcher 打点）。失败时缺片本就要重下，删掉不影响续传。
+            if (!string.IsNullOrEmpty(lastTmp) && Directory.Exists(lastTmp))
+                SegmentPatcher.ClearBadFiles(lastTmp, log);
         }
 
+        /// <summary>
+        /// 补片三阶段（第 1/7 项）：① 整轮续跑重下 → ② 坏片隔离（改名 .bad）后整轮再跑 → ③ 相邻顶替。
+        /// 顺序不许颠倒：①② 都是无损的，救得回来就不该留重复画面；只有 ①② 用尽才允许 ③ 这条有损手段。
+        /// 阶段推进走 PatchPlan.Next 这一条唯一真源，重跑次数由 fgRestartCount 单独记账。
+        /// </summary>
         private bool TryAutoPatch(int code)
         {
             if (cfg == null || !cfg.AutoPatch) return false;
-            if (patchStage >= 2) return false;
+            if (patchStage == PatchStage.Done) return false;
+            if (patchStage == PatchStage.Replace)
+            {
+                // ③ 顶替那一轮也跑过、续跑仍然失败：三阶段全部用尽，把结论交回常规失败口径
+                patchStage = PatchStage.Done;
+                log.Warn(">> 自动补片：三阶段已用尽（①整轮续跑重下 ②坏片隔离后整轮重跑 ③相邻顶替），仍有缺失，停止自动补片");
+                return false;
+            }
 
             // 鉴权/网络失效不是残片：补片只是拿同一条过期链接再撞一次 403，
             // 白等一轮 10 次重试（实测 15 秒）后报同样的错，还容易被误读成源站坏片。
@@ -268,21 +293,24 @@ namespace Rem.UI
 
             string reason = sawJobFailed ? "引擎报错（坏片或合并失败）" : (code != 0 ? "退出码 " + code : "未生成产物文件");
 
-            if (patchStage == 0)
+            PatchStage next = PatchPlan.Next(patchStage);
+            if (next == PatchStage.Done) return false;
+            // 进入顶替的判据唯一：上一阶段必须确实是坏片隔离，不接受任何旁路
+            if (next == PatchStage.Replace && !PatchPlan.AllowReplace(patchStage))
             {
-                patchStage = 1;
-                sawJobFailed = false;
-                log.Warn(">> 自动补片 1/2：" + reason + "，重新拉取清单，保留已下载分片只补缺的部分");
-                return RestartRun();
+                patchStage = PatchStage.Done;
+                log.Warn(">> 自动补片：未经坏片隔离就想进入顶替，已拒绝并停止自动补片");
+                return false;
             }
 
-            patchStage = 2;
+            patchStage = next;
             sawJobFailed = false;
-            log.Warn(">> 自动补片 2/2：重新下载后仍有缺失，改用前后相邻分片顶替");
+            log.Warn(">> 自动补片 " + PatchPlan.StageNo(next) + "/3（" + reason + "）：" + PatchPlan.StageText(next));
 
-            // P1-2：补片要逐片开文件、按 AES 长度/Tail 判坏、必要时顶替重写，几千片就是秒级，
-            // 不能留在 UI 线程上。这里只发起，判定与续跑由 FinishPatch 回投后继续。
-            StartPatchAsync(lastTmp, cfg.PatchPercent);
+            // ① 只重拉清单续跑，不改任何分片文件；②③ 要逐片开文件判定，下沉到线程池
+            if (next == PatchStage.Resume) return RestartRun();
+
+            StartPatchAsync(lastTmp, cfg.PatchPercent, PatchPlan.WorkOf(next));
             return true;
         }
 
@@ -397,6 +425,14 @@ namespace Rem.UI
                 {
                     string[] left = Directory.GetFileSystemEntries(parts);
                     if (left.Length == 0) Fs.TryDeleteDir(parts);
+                }
+                // 本任务名下所有续传文件也一并清掉：RemoveResume() 只删本次运行写成的那一份，
+                // 暂停/取消/换 Id 重开留下的同名 *.resume.json 会一直躺在保存目录里，
+                // 表现为「已经下载完了还提示有未完成任务、拖进去又要续传」
+                List<string> stale = TmpGuard.PruneResumeFiles(currentArgs.SaveDir, currentArgs.SaveName);
+                for (int i = 0; i < stale.Count; i++)
+                {
+                    log.Dim(">> 已清理续传文件残留：" + Path.GetFileName(stale[i]));
                 }
                 PruneTracks(currentArgs.SaveDir, currentArgs.SaveName);
             }

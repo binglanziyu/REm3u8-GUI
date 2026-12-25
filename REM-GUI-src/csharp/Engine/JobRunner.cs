@@ -26,6 +26,10 @@ namespace Rem.Engine
     {
         public int Done;
         public int Total;
+        // 续传底数：起跑前盘上已有的分片数（SeedDone 写入）。引擎续传时会从 0 重新报「done/总数」，
+        // 没有底数就会看到进度 0% → 猛跳到 60% 多的「从 0 重头跳」；底数同时是单调下限，
+        // 任何一帧小于它的 done 都被抬回底数，进度不再倒退。
+        public int DoneFloor;
         public double Pct = -1;
         public string Speed = "";
         // 引擎在收口帧里给出的整片总大小（如 "1.95GB"）：这是容量，绝不能再当速率
@@ -83,6 +87,8 @@ namespace Rem.Engine
         public void Reset()
         {
             Done = 0; Total = 0; Pct = -1; Speed = ""; Size = ""; Eta = "";
+            // 底数按任务清零：否则上一条续传任务的底数会带进下一条，把新任务直接从半路开始算
+            DoneFloor = 0;
             LastFrameAt = DateTime.MinValue;
             PostPhase = false;
             // F-4：护栏与探针按任务重置，避免上一条超长任务把上限带进下一条普通任务
@@ -98,6 +104,17 @@ namespace Rem.Engine
         {
             if (all <= segCeil) return;
             segCeil = all > MaxSegmentsFramed ? MaxSegmentsFramed : all;
+        }
+
+        /// <summary>
+        /// 续传底数在「总数 = all」这个分母下的落点：底数不许等于总数（那等于凭空宣布 100%，
+        /// 最后一格留给引擎自己收口），也不许超过总数。
+        /// </summary>
+        private int FloorFor(int all)
+        {
+            if (DoneFloor <= 0 || all <= 0) return 0;
+            int cap = all > 1 ? all - 1 : all;
+            return DoneFloor > cap ? cap : DoneFloor;
         }
 
         /// <summary>从一行输出里抽取进度；返回 true 表示这行是进度帧（不再进日志）。</summary>
@@ -117,8 +134,9 @@ namespace Rem.Engine
                     if (int.TryParse(mseg.Groups[1].Value, out segAll) && segAll > 0 && segAll <= MaxSegmentsFramed)
                     {
                         Total = segAll;
-                        Done = 0;
-                        Pct = 0;
+                        // 续传：这一行只是补总数，不能让已落盘的底数被打回 0
+                        Done = FloorFor(segAll);
+                        Pct = segAll > 0 ? Done * 100.0 / segAll : 0;
                         // F-4：流信息行已经证实了真实总片数，裸计数路径的护栏同步放宽
                         WidenSegCeil(segAll);
                     }
@@ -221,6 +239,9 @@ namespace Rem.Engine
         {
             Total = all;
             Done = done > all ? all : done;
+            // 续传防倒退：引擎续传时从 0 重报「done/总数」，已落盘的底数当前最低进度
+            int floor = FloorFor(all);
+            if (Done < floor) Done = floor;
             Pct = Total > 0 ? Done * 100.0 / Total : 0;
             LastFrameAt = DateTime.Now;
             // 满 100 就是收口帧：速率和剩余时间都是「还在跑」才成立的信息，留着只会误导
@@ -236,6 +257,9 @@ namespace Rem.Engine
             // 下载阶段只要已经拿到过「N/M」基准，纯百分比帧一律不采信：
             // RE 下载途中会刷子任务自己的 100.0%，采纳它会把进度条顶满再打回来（界面抽一下）
             if (!PostPhase && Total > 0) return;
+            // 引擎偶尔给出本段内的相对百分比或略超 100 的数：越界就地夹住，别让它顶穿进度条
+            if (pct > 100) pct = 100;
+            if (pct < 0) pct = 0;
             Pct = pct;
             if (pct >= 100 && Total > 0 && Done < Total) Done = Total;
             LastFrameAt = DateTime.Now;
@@ -299,9 +323,36 @@ namespace Rem.Engine
             if (capped) fromDisk = cap;
             if (fromDisk <= Done) return false;
             Done = fromDisk;
+            // 盘上计数同样构成底数：之后再收到更小的 done 帧，进度也不回退
+            DoneFloor = Done;
             Pct = Done * 100.0 / Total;
             // 封顶时速率和剩余时间都失去意义（剩余的是后处理，不是下载），别挂在界面上误导
             if (capped || Pct >= 100) { Speed = ""; Eta = ""; }
+            return true;
+        }
+
+        /// <summary>
+        /// 续传起点：起跑前盘上已有的分片数。引擎续传时会从 1 重新报「done/总数」，
+        /// 没有起点就会看到 0% → 一下跳到几十%（「从 0 重头跳」）；
+        /// 写进 DoneFloor 后它同时是单调下限，之后任何更小的值都被抬回。
+        /// 总数未知时只记底数，等「N/M」帧给出分母再落成百分比。
+        /// </summary>
+        public bool SeedDone(int fromDisk)
+        {
+            if (fromDisk <= 0) return false;
+            if (fromDisk <= DoneFloor) return false;
+            DoneFloor = fromDisk;
+            if (Total > 0)
+            {
+                int cap = Total > 1 ? Total - 1 : Total;
+                int d = DoneFloor > cap ? cap : DoneFloor;
+                if (d > Done) { Done = d; Pct = Done * 100.0 / Total; }
+            }
+            else if (fromDisk > Done)
+            {
+                Done = fromDisk;
+            }
+            if (Pct >= 100) { Speed = ""; Eta = ""; }
             return true;
         }
 
@@ -337,6 +388,7 @@ namespace Rem.Engine
             {
                 double p = Pct;
                 if (p < 0 && Total > 0) p = Done * 100.0 / Total;
+                if (p > 100) p = 100;
                 string pctText = p < 0 ? "--" : p.ToString("0.0");
                 string s = Done + "/" + (Total > 0 ? Total.ToString() : "?") + "   " + pctText + "%";
                 if (!string.IsNullOrEmpty(Size)) s += "   ·   共 " + Size;

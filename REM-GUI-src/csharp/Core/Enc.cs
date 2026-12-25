@@ -139,13 +139,16 @@ namespace Rem.Core
             }
 
             string s = null;
+            // 引擎按 OEM(936) 输出时，几乎每一行都不是合法 UTF-8：严格解码抛异常是这条路径的常态。
+            // 逐条 Note.Swallow 会把 diag.log 刷成 DecoderFallbackException 瀑布（实测单次任务 300+ 条），
+            // 故与 TryUtf8/TryAnsi 同口径节流：首条必留痕、之后每 500 次留一条。
             try { s = Esc(Utf8Strict, buf, off, len); }
-            catch (Exception __ex) { Note.Swallow("Enc.Utf8Line", __ex); s = null; }
+            catch (Exception __ex) { if (ProbeNote("Enc.Utf8Line")) Note.Swallow("Enc.Utf8Line", __ex); s = null; }
             if (s == null)
             {
                 // 不是合法 UTF-8 → 按系统 ANSI 解；解出来若仍是 mojibake，Repair 会再兜一次
                 try { s = Esc(Oem, buf, off, len); }
-                catch (Exception __ex) { Note.Swallow("Enc.AnsiLine", __ex); s = Esc(Latin1, buf, off, len); }
+                catch (Exception __ex) { if (ProbeNote("Enc.AnsiLine")) Note.Swallow("Enc.AnsiLine", __ex); s = Esc(Latin1, buf, off, len); }
             }
             return Repair(s);
         }

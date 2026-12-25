@@ -87,7 +87,7 @@ namespace Rem.UI
             NewLabel("补片上限", x, y + 3, labelW);
             numPatch = Theme.NewField(this, x + labelW, y, 60, 26);
             numPatch.Text = (PatchPercent >= AppConfig.PatchPercentMin && PatchPercent <= AppConfig.PatchPercentMax
-                ? PatchPercent : 50).ToString();
+                ? PatchPercent : AppConfig.PatchPercentDefault).ToString();
             numPatch.MaxLength = 3;
             numPatch.KeyPress += delegate (object s, KeyPressEventArgs e)
             {

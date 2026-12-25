@@ -305,6 +305,9 @@ namespace Rem.UI
                 jobIndex++;
                 jobStart = DateTime.Now;
                 prog.Reset();
+                // 续传起跑先垫底：盘上已有多少分片，进度就从那一格开始，且此后不再低于它。
+                // 引擎续传时会从 0 重新报「done/总数」，不垫底就是「0% → 猛跳」且可能往回退
+                if (!string.IsNullOrEmpty(args.TmpDir)) SeedResumeProgress(prog, args.TmpDir);
                 // 每次起跑都从下载阶段算起：上一轮的合并态不能继承，
                 // 否则新一轮一开局进度条就画成不确定态
                 jobPhase = JobPhase.Download;

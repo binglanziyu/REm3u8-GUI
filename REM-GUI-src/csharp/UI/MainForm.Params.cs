@@ -45,7 +45,7 @@ namespace Rem.UI
         {
             NormalizeSpeed();
             numThreads.Text = NumOf(numThreads, 16).ToString();
-            numRetries.Text = NumOf(numRetries, 3).ToString();
+            numRetries.Text = NumOf(numRetries, AppConfig.RetriesDefault).ToString();
             numTimeout.Text = NumOf(numTimeout, 15).ToString();
             CollectConfig();
             SaveConfig();

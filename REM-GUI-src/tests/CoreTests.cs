@@ -69,7 +69,14 @@ namespace Rem.Tests
             TestArgBuilder();
             TestProgress();
             TestSegmentPatcher();
+            TestPatchContractAndDedup();
+            TestPatchLossyVerdict();
+            TestPatchIsolateMode();
+            TestFailSignalsTiers();
             TestSponsorAndTmpGuard();
+            TestResumeOwnershipId8();
+            TestResumeProgressFloor();
+            TestResumeCleanup();
 
             Console.WriteLine();
             Console.WriteLine("pass=" + pass + "  fail=" + fail);
@@ -259,7 +266,9 @@ namespace Rem.Tests
                 }
                 File.WriteAllText(Path.Combine(rateDir, "raw.m3u8"), m3u.ToString());
                 Eq(100, SegmentPatcher.ExpectedCount(rateDir), "补片比例: 清单 100 片");
-                for (int i = 0; i < 50; i++) File.WriteAllText(Path.Combine(rateStream, i + ".ts"), "R" + i);
+                // 3.2.3 起规范宽度取「众数宽度」：本组用例一律按 2 位补零命名，
+                // 保证一组分片内部宽度一致，才能验的是残片率/上限口径而不是命名宽度
+                for (int i = 0; i < 50; i++) File.WriteAllText(Path.Combine(rateStream, i.ToString("D2") + ".ts"), "R" + i);
 
                 PatchReport rate = SegmentPatcher.Patch(rateDir, true, null);
                 Eq(50, rate.Missing, "补片比例: 缺 50 片");
@@ -272,7 +281,7 @@ namespace Rem.Tests
                 string overStream = Path.Combine(overDir, "0____");
                 Directory.CreateDirectory(overStream);
                 File.WriteAllText(Path.Combine(overDir, "raw.m3u8"), m3u.ToString());
-                for (int i = 0; i < 49; i++) File.WriteAllText(Path.Combine(overStream, i + ".ts"), "O" + i);
+                for (int i = 0; i < 49; i++) File.WriteAllText(Path.Combine(overStream, i.ToString("D2") + ".ts"), "O" + i);
 
                 PatchReport over = SegmentPatcher.Patch(overDir, true, null);
                 Eq(51, over.Absent, "补片比例: 51 片全部是未下载");
@@ -285,7 +294,7 @@ namespace Rem.Tests
                 string customStream = Path.Combine(customDir, "0____");
                 Directory.CreateDirectory(customStream);
                 File.WriteAllText(Path.Combine(customDir, "raw.m3u8"), m3u.ToString());
-                for (int i = 0; i < 70; i++) File.WriteAllText(Path.Combine(customStream, i + ".ts"), "C" + i);
+                for (int i = 0; i < 70; i++) File.WriteAllText(Path.Combine(customStream, i.ToString("D2") + ".ts"), "C" + i);
 
                 PatchReport custom = SegmentPatcher.Patch(customDir, true, null, 20);
                 Eq(30, custom.Patched, "补片上限可调: 30% 缺口全是未下载，上限 20% 也不放弃");
@@ -296,7 +305,7 @@ namespace Rem.Tests
                 string custom2Stream = Path.Combine(custom2Dir, "0____");
                 Directory.CreateDirectory(custom2Stream);
                 File.WriteAllText(Path.Combine(custom2Dir, "raw.m3u8"), m3u.ToString());
-                for (int i = 0; i < 70; i++) File.WriteAllText(Path.Combine(custom2Stream, i + ".ts"), "C" + i);
+                for (int i = 0; i < 70; i++) File.WriteAllText(Path.Combine(custom2Stream, i.ToString("D2") + ".ts"), "C" + i);
 
                 PatchReport custom2 = SegmentPatcher.Patch(custom2Dir, true, null, 40);
                 Eq(30, custom2.Patched, "补片上限可调: 30% 缺口在 40% 上限内全补");
@@ -347,7 +356,7 @@ namespace Rem.Tests
                 for (int i = 0; i < 20; i++)
                 {
                     bool cut = (i == 5 || i == 15);
-                    File.WriteAllBytes(Path.Combine(badRateStream, i + ".ts"), new byte[cut ? 150 : 160]);
+                    File.WriteAllBytes(Path.Combine(badRateStream, i.ToString("D2") + ".ts"), new byte[cut ? 150 : 160]);
                 }
                 PatchReport badRate = SegmentPatcher.Patch(badRateDir, true, null, 5);
                 Eq(20, badRate.Total, "残片闸门: 预期 20 片");
@@ -355,7 +364,7 @@ namespace Rem.Tests
                 Eq(0, badRate.Absent, "残片闸门: 没有未下载分片");
                 Eq(0, badRate.Patched, "残片闸门: 残片率 10% 超 5% 上限，残片不补");
                 Eq(2, badRate.Skipped, "残片闸门: 放弃 2 片并留痕");
-                Ok(new FileInfo(Path.Combine(badRateStream, "5.ts")).Length == 150, "残片闸门: 残片保持原样，未被邻片覆盖");
+                Ok(new FileInfo(Path.Combine(badRateStream, "05.ts")).Length == 150, "残片闸门: 残片保持原样，未被邻片覆盖");
                 Eq(0, Directory.GetFiles(badRateStream, "*.bad").Length, "残片闸门: 没补就不该有 .bad 留证");
 
                 // 口径分离的关键场景：残片率超限只挡残片，未下载分片照补。
@@ -371,7 +380,7 @@ namespace Rem.Tests
                 {
                     if (i >= 10 && i <= 13) continue;   // 未下载
                     bool cut = (i == 5 || i == 25);
-                    File.WriteAllBytes(Path.Combine(mixedStream, i + ".ts"), new byte[cut ? 150 : 160]);
+                    File.WriteAllBytes(Path.Combine(mixedStream, i.ToString("D2") + ".ts"), new byte[cut ? 150 : 160]);
                 }
                 PatchReport mixed = SegmentPatcher.Patch(mixedDir, true, null, 2);
                 Eq(40, mixed.Total, "口径分离: 预期 40 片");
@@ -380,7 +389,7 @@ namespace Rem.Tests
                 Eq(4, mixed.Patched, "口径分离: 残片不补，未下载的 4 片照常补齐");
                 Eq(2, mixed.Skipped, "口径分离: 只放弃 2 片残片");
                 Ok(File.Exists(Path.Combine(mixedStream, "10.ts")), "口径分离: 未下载分片已顶替补上");
-                Ok(new FileInfo(Path.Combine(mixedStream, "5.ts")).Length == 150, "口径分离: 残片原样保留");
+                Ok(new FileInfo(Path.Combine(mixedStream, "05.ts")).Length == 150, "口径分离: 残片原样保留");
 
                 // 非加密流：正常分片长度本来就五花八门，一律不许按长度判坏
                 string plainDir = Path.Combine(root, "plain");
@@ -398,6 +407,100 @@ namespace Rem.Tests
                 Eq(10, plainDry.Present, "非加密流: 10 片全部算完好");
                 PatchReport plainReal = SegmentPatcher.Patch(plainDir, true, null);
                 Eq(0, plainReal.Patched, "非加密流: 一律不补片");
+
+            // ---- 3.2.3：命名宽度统一 / .ts.tmp 判坏 / 分片齐全不判死 ----
+            {
+                string wRoot = Path.Combine(Path.GetTempPath(), "rem_patch_" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    // 场景一：规范宽度 3（三片占多数），37.ts 属非规范宽度脏命名
+                    string wDemo = Path.Combine(wRoot, "demo");
+                    string wStream = Path.Combine(wDemo, "0____");
+                    Directory.CreateDirectory(wStream);
+                    File.WriteAllText(Path.Combine(wStream, "038.ts"), "x");
+                    File.WriteAllText(Path.Combine(wStream, "039.ts"), "x");
+                    File.WriteAllText(Path.Combine(wStream, "040.ts"), "x");
+                    File.WriteAllText(Path.Combine(wStream, "37.ts"), "x");
+                    PatchReport wRep = SegmentPatcher.Patch(wDemo, false, null);
+                    Eq(3, wRep.Present, "宽度: 只有规范宽度的 3 片算已下载");
+                    Eq(38, wRep.Absent, "宽度: 37 及之前的索引全部算未下载");
+                    Eq(0, wRep.Bad, "宽度: 非加密流不按长度判坏");
+                    int hit37 = 0;
+                    string name37 = "";
+                    for (int q = 0; q < wRep.Items.Count; q++)
+                    {
+                        if (wRep.Items[q].Index != 37) continue;
+                        hit37++;
+                        name37 = wRep.Items[q].TargetName;
+                    }
+                    Eq(1, hit37, "宽度: 37 只作为缺失项出现一次");
+                    Eq(1, name37 == "037.ts" ? 1 : 0, "宽度: 补片目标名须按规范宽度补零成 037.ts");
+
+                    // 场景二：.ts.tmp 残留即坏片铁证，即便 002.ts 存在且长度对得上 16
+                    byte[] aligned = new byte[160];
+                    string tmpRoot = Path.Combine(Path.GetTempPath(), "rem_patch_" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        string tmpDemo = Path.Combine(tmpRoot, "demo");
+                        string tmpStream = Path.Combine(tmpDemo, "1____");
+                        Directory.CreateDirectory(tmpStream);
+                        for (int q = 0; q < 6; q++) File.WriteAllBytes(Path.Combine(tmpStream, "00" + q + ".ts"), aligned);
+                        File.WriteAllBytes(Path.Combine(tmpStream, "002.ts.tmp"), aligned);
+                        PatchReport tRep = SegmentPatcher.Patch(tmpDemo, false, null);
+                        Eq(1, tRep.Bad, "tmp: 002.ts.tmp 使第 2 片判坏");
+                        Eq(5, tRep.Present, "tmp: 其余 5 片完好");
+                        Eq(0, tRep.Absent, "tmp: 6 片文件都在盘上，无未下载");
+                        Eq(1, tRep.Missing, "tmp: 缺片数按判坏计 1 片");
+                        int tmpHit = 0;
+                        for (int q = 0; q < tRep.Items.Count; q++)
+                        {
+                            if (tRep.Items[q].Index == 2) tmpHit++;
+                        }
+                        Eq(1, tmpHit, "tmp: 第 2 片进入补片清单");
+                        Eq(1, File.Exists(Path.Combine(tmpStream, "002.ts.tmp")) ? 1 : 0, "tmp: .tmp 文件本身不得被删除");
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); }
+                        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("cleanup: " + ex.Message); }
+                    }
+
+                    // 场景三：分片本来就齐，Missing==0 时不得判「补片失败」
+                    string okRoot = Path.Combine(Path.GetTempPath(), "rem_patch_" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        string okDemo = Path.Combine(okRoot, "demo");
+                        string okStream = Path.Combine(okDemo, "0____");
+                        Directory.CreateDirectory(okStream);
+                        for (int q = 0; q < 4; q++) File.WriteAllBytes(Path.Combine(okStream, "00" + q + ".ts"), aligned);
+                        PatchReport okRep = SegmentPatcher.Patch(okDemo, false, null);
+                        Eq(0, okRep.Missing, "齐全: 4 片都在，缺 0 片");
+                        Eq(0, okRep.Patched, "齐全: 无需补片，patched 必为 0");
+                        Eq(1, (okRep.Missing == 0 && okRep.Failed == 0 && okRep.Skipped == 0) ? 1 : 0,
+                           "齐全: 命中『分片已齐全』分支，不得判补片失败");
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(okRoot)) Directory.Delete(okRoot, true); }
+                        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("cleanup: " + ex.Message); }
+                    }
+                }
+                finally
+                {
+                    try { if (Directory.Exists(wRoot)) Directory.Delete(wRoot, true); }
+                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine("cleanup: " + ex.Message); }
+                }
+            }
+
+            // 索引解析：.ts.tmp 能取回索引与扩展名，非分片文件不误认
+            {
+                int tmpIdx;
+                string tmpExt;
+                Eq(1, SegmentPatcher.ParseTmpIndex("037.ts.tmp", out tmpIdx, out tmpExt) ? 1 : 0, "tmp: 037.ts.tmp 可识别");
+                Eq(37, tmpIdx, "tmp: 037.ts.tmp 索引为 37");
+                Eq(1, tmpExt == ".ts" ? 1 : 0, "tmp: 037.ts.tmp 扩展名为 .ts");
+                Eq(0, SegmentPatcher.ParseTmpIndex("raw.m3u8", out tmpIdx, out tmpExt) ? 1 : 0, "tmp: raw.m3u8 不算 tmp 残留");
+            }
 
                 // 判据本身单独验：样本与对齐率任一不达标都不认成加密流
                 SortedDictionary<int, string> aesMap = new SortedDictionary<int, string>();
@@ -646,7 +749,8 @@ namespace Rem.Tests
             p.Reset();
             p.Feed("5/3 20.0%", out spd);
             Ok(p.MainText.StartsWith("3/3", StringComparison.Ordinal) && p.PercentInt == 100,
-               "Done 超 Total 时主文案与百分比同步截断到 100%");
+               "Done 超 Total 时主文案与百分比同步截断到 100%");
+
 
             // 重定向后进度帧之间既无换行也无回车，832 帧粘成一条几十 KB 的长行。
             // 必须只取最后一帧，否则界面永远定格在首帧的 0/64 0.00%
@@ -1110,6 +1214,357 @@ namespace Rem.Tests
             Ok(FailSignals.LooksLikeEngineFailure("Mux failed: 混流失败"), "Mux failed → 判引擎失败");
             Ok(FailSignals.LooksLikeEngineFailure("ERROR: Failed to write output"), "ERROR: Failed → 判引擎失败");
             Ok(!FailSignals.LooksLikeEngineFailure("下载速度 1.2 MB/s"), "普通日志行 → 不误报失败");
+        }
+
+        // ---------------- 补片阶段契约 + 顶替源去污染（第 2 / 7 项） ----------------
+        private static void TestPatchContractAndDedup()
+        {
+            // ---- 阶段契约：推进、允许顶替判据、磁盘动作类型都必须是单一真源 ----
+            Eq(0, (int)PatchStage.Idle, "阶段契约: Idle=0");
+            Eq(1, (int)PatchStage.Resume, "阶段契约: Resume=1");
+            Eq(2, (int)PatchStage.Isolate, "阶段契约: Isolate=2");
+            Eq(3, (int)PatchStage.Replace, "阶段契约: Replace=3");
+            Eq(4, (int)PatchStage.Done, "阶段契约: Done=4");
+            Ok(PatchPlan.Next(PatchStage.Idle) == PatchStage.Resume, "阶段推进: Idle → Resume（整轮续跑重下）");
+            Ok(PatchPlan.Next(PatchStage.Resume) == PatchStage.Isolate, "阶段推进: Resume → Isolate（坏片隔离）");
+            Ok(PatchPlan.Next(PatchStage.Isolate) == PatchStage.Replace, "阶段推进: Isolate → Replace（相邻顶替）");
+            Ok(PatchPlan.Next(PatchStage.Replace) == PatchStage.Done, "阶段推进: Replace → Done");
+            Ok(PatchPlan.Next(PatchStage.Done) == PatchStage.Done, "阶段推进: Done 不再前进，不回退也不循环");
+            Ok(!PatchPlan.AllowReplace(PatchStage.Idle), "顶替判据: 未开始不许顶替");
+            Ok(!PatchPlan.AllowReplace(PatchStage.Resume), "顶替判据: 隔离阶段没跑过一律不许顶替");
+            Ok(PatchPlan.AllowReplace(PatchStage.Isolate), "顶替判据: 只有在隔离阶段才允许顶替");
+            Ok(PatchPlan.WorkOf(PatchStage.Isolate) == PatchMode.Isolate, "动作类型: Isolate 阶段只改名隔离，不动邻片");
+            Ok(PatchPlan.WorkOf(PatchStage.Replace) == PatchMode.Replace, "动作类型: 顶替阶段才复制邻片");
+            Ok(PatchPlan.WorkOf(PatchStage.Resume) == PatchMode.Replace, "动作类型: 非隔离阶段不走改名隔离（PatchMode 为命名空间级枚举）");
+
+            // ---- 顶替源去污染：坏片、本次已顶替的产物都不得再当源 ----
+            SortedDictionary<int, string> map = new SortedDictionary<int, string>();
+            map[2] = "2.ts";
+            map[3] = "3.ts";
+            map[4] = "4.ts";
+            List<int> bad = new List<int>();
+            List<int> replaced = new List<int>();
+            Eq(4, SegmentPatcher.PickSource(map, 5, bad, replaced), "去污染: 无已顶替时取最近的前一片");
+            replaced.Add(4);
+            Eq(3, SegmentPatcher.PickSource(map, 5, bad, replaced), "去污染: 已顶替产物 4.ts 不得再当源");
+            replaced.Add(3);
+            Eq(2, SegmentPatcher.PickSource(map, 5, bad, replaced), "去污染: 连续排除后回退到 2.ts");
+            bad.Add(2);
+            Eq(-1, SegmentPatcher.PickSource(map, 5, bad, replaced), "去污染: 全是坏片/已顶替 → 宁可不补也不级联复制");
+            Eq(-1, SegmentPatcher.PickSource(map, 2, bad, replaced), "去污染: 前方没有完好片、后方又全被排除 → -1");
+            Eq(-1, SegmentPatcher.PickSource(map, 1, bad, replaced), "去污染: 前方无片且后方全坏/已顶替 → -1，绝不自我引用");
+
+            string root = Path.Combine(Path.GetTempPath(), "rem_dedup_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                // 0-3 真片在盘，4-7 未下载：老实现把顶替产物写回候选表，第 5 片会拿第 4 片当源，
+                // 一路级联复制，整段缺口变成同一画面（污染面远超原始缺口）。
+                string dir = Path.Combine(root, "demo");
+                string stream = Path.Combine(dir, "0____");
+                Directory.CreateDirectory(stream);
+                StringBuilder m3u = new StringBuilder("#EXTM3U" + "\n");
+                for (int i = 0; i < 8; i++)
+                {
+                    m3u.Append("#EXTINF:4,").Append("\n").Append(i).Append(".ts\n");
+                }
+                File.WriteAllText(Path.Combine(dir, "raw.m3u8"), m3u.ToString());
+                for (int i = 0; i < 4; i++) File.WriteAllText(Path.Combine(stream, i + ".ts"), "S" + i);
+
+                PatchReport rep = SegmentPatcher.Patch(dir, true, null);
+                Eq(8, rep.Total, "去污染: 预期 8 片");
+                Eq(4, rep.Patched, "去污染: 4-7 四片全部顶替");
+                Eq(0, rep.Failed, "去污染: 没有补不上的片");
+                int fromReal = 0;
+                int withSource = 0;
+                for (int i = 0; i < rep.Items.Count; i++)
+                {
+                    if (rep.Items[i].SourceName.Length == 0) continue;
+                    withSource++;
+                    if (rep.Items[i].SourceName == "3.ts") fromReal++;
+                }
+                Eq(4, withSource, "去污染: 恰好 4 片有顶替源");
+                Eq(4, fromReal, "去污染: 顶替源全部是盘上真实分片 3.ts，无级联复制");
+                Eq(4, rep.Evidence.Count, "去污染: 留证逐片记录「目标 ← 源」，未下载片不造 .bad");
+                Eq(0, Directory.GetFiles(stream, "*.bad").Length, "去污染: 分片目录不落任何 .bad");
+                Ok(!rep.Lossy, "去污染: 缺口全部补齐时不得判有损");
+                Ok(PatchPlan.Judge(rep) == PatchVerdict.Patched, "去污染: 补齐且无缺口 → Patched");
+            }
+            finally
+            {
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("cleanup: " + ex.Message); }
+            }
+        }
+
+        // ---------------- 部分补齐不得报「已补齐」（第 3 / 4 项：有损判定） ----------------
+        private static void TestPatchLossyVerdict()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "rem_lossy_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                // 20 片：10、11 未下载（可顶替上），第 3 片被截断（残片率闸门 1% → 只能放弃）
+                StringBuilder m3u = new StringBuilder("#EXTM3U" + "\n");
+                for (int i = 0; i < 20; i++)
+                {
+                    m3u.Append("#EXTINF:4,").Append("\n").Append(i).Append(".ts\n");
+                }
+                string dir = Path.Combine(root, "mixed");
+                string stream = Path.Combine(dir, "0____");
+                Directory.CreateDirectory(stream);
+                File.WriteAllText(Path.Combine(dir, "raw.m3u8"), m3u.ToString());
+                for (int i = 0; i < 20; i++)
+                {
+                    if (i == 10 || i == 11) continue;
+                    File.WriteAllBytes(Path.Combine(stream, i.ToString("D2") + ".ts"), new byte[i == 3 ? 150 : 160]);
+                }
+
+                PatchReport rep = SegmentPatcher.Patch(dir, true, null, 1);
+                Eq(2, rep.Patched, "有损判定: 未下载的 10、11 两片顶替上");
+                Eq(1, rep.Skipped, "有损判定: 残片超闸门放弃 1 片");
+                Ok(rep.Lossy, "有损判定: 顶替了但仍有缺口 → Lossy 为真");
+                Ok(!rep.Complete, "有损判定: 有缺口时 Complete 必须为假");
+                Eq(1, rep.Remain, "有损判定: 剩余缺口 = 放弃 + 补失败");
+                Ok(PatchPlan.Judge(rep) == PatchVerdict.Lossy, "有损判定: Judge → Lossy，不得报成已补齐");
+                Ok(PatchPlan.Judge(null) == PatchVerdict.Failed, "有损判定: 空报告 → Failed");
+
+                // 分片本来就齐 → Clean
+                string cleanDir = Path.Combine(root, "clean");
+                string cleanStream = Path.Combine(cleanDir, "0____");
+                Directory.CreateDirectory(cleanStream);
+                File.WriteAllText(Path.Combine(cleanDir, "raw.m3u8"), m3u.ToString());
+                for (int i = 0; i < 20; i++)
+                {
+                    File.WriteAllText(Path.Combine(cleanStream, i.ToString("D2") + ".ts"), "K" + i);
+                }
+                PatchReport clean = SegmentPatcher.Patch(cleanDir, true, null);
+                Ok(clean.Complete, "有损判定: 分片齐全时 Complete 为真");
+                Ok(PatchPlan.Judge(clean) == PatchVerdict.Clean, "有损判定: 分片齐全 → Clean");
+
+                // 20 片里 0-9 只剩 .tmp（没写完的铁证、坏片），残片率 50% 远超 1% 闸门：
+                // 一片都没补上，只能判 Failed，绝不能报成已补齐
+                string deadDir = Path.Combine(root, "dead");
+                string deadStream = Path.Combine(deadDir, "0____");
+                Directory.CreateDirectory(deadStream);
+                StringBuilder deadM3u = new StringBuilder("#EXTM3U" + "\n");
+                for (int i = 0; i < 20; i++)
+                {
+                    deadM3u.Append("#EXTINF:4,").Append("\n").Append(i).Append(".ts\n");
+                    if (i < 10) File.WriteAllText(Path.Combine(deadStream, i + ".ts.tmp"), "half");
+                    else File.WriteAllText(Path.Combine(deadStream, i + ".ts"), "OK");
+                }
+                File.WriteAllText(Path.Combine(deadDir, "raw.m3u8"), deadM3u.ToString());
+                PatchReport dead = SegmentPatcher.Patch(deadDir, true, null, 1);
+                Eq(0, dead.Patched, "有损判定: 无完好源可顶替时一片都不补");
+                Eq(10, dead.Skipped, "有损判定: 残片率 100% 超闸门，整组放弃而不是乱顶");
+                Ok(!dead.Complete, "有损判定: 整组放弃时 Complete 必为假");
+                Ok(PatchPlan.Judge(dead) == PatchVerdict.Failed, "有损判定: 一片没救回来 → Failed");
+            }
+            finally
+            {
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("cleanup: " + ex.Message); }
+            }
+        }
+
+        // ---------------- 坏片隔离：只改盘不顶替，收尾清掉 .bad（第 1 / 9 项） ----------------
+        private static void TestPatchIsolateMode()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "rem_iso_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                // 20 片：第 2 片被截断（AES 长度判坏），第 4 片留了 .ts.tmp（下载没写完的铁证）
+                string dir = Path.Combine(root, "aes");
+                string stream = Path.Combine(dir, "0____");
+                Directory.CreateDirectory(stream);
+                StringBuilder m3u = new StringBuilder("#EXTM3U" + "\n");
+                for (int i = 0; i < 20; i++)
+                {
+                    m3u.Append("#EXTINF:4,").Append("\n").Append(i).Append(".ts\n");
+                }
+                File.WriteAllText(Path.Combine(dir, "raw.m3u8"), m3u.ToString());
+                for (int i = 0; i < 20; i++)
+                {
+                    File.WriteAllBytes(Path.Combine(stream, i.ToString("D2") + ".ts"), new byte[i == 2 ? 150 : 160]);
+                }
+                File.WriteAllText(Path.Combine(stream, "04.ts.tmp"), "half");
+
+                PatchReport dry = SegmentPatcher.Isolate(dir, false, null);
+                Eq(0, dry.Patched, "隔离: 预演一律不顶替");
+                Eq(2, dry.Isolated, "隔离: 预演算出 2 片待隔离（坏片 + 残留 .tmp）");
+                Ok(!File.Exists(Path.Combine(stream, "02.ts.bad")), "隔离: 预演不动盘");
+
+                PatchReport iso = SegmentPatcher.Isolate(dir, true, null);
+                Eq(0, iso.Patched, "隔离: 只隔离不顶替，Patched 必为 0");
+                Eq(0, iso.Failed, "隔离: 没有隔离失败");
+                Eq(2, iso.Isolated, "隔离: 坏片与残留 .tmp 各隔离 1 片");
+                Ok(!File.Exists(Path.Combine(stream, "02.ts")), "隔离: 坏片已从盘上移走，等整轮重下");
+                Ok(File.Exists(Path.Combine(stream, "02.ts.bad")), "隔离: 坏片改名 .bad 留证");
+                Ok(!File.Exists(Path.Combine(stream, "04.ts.tmp")), "隔离: 残留 .tmp 也已移走");
+                Ok(File.Exists(Path.Combine(stream, "04.ts.tmp.bad")), "隔离: .tmp 同样落 .bad 留证");
+                Ok(iso.Changed, "隔离: 隔离也算动过盘（Changed 为真）");
+                Eq(3, iso.Evidence.Count, "隔离: 留证名单逐条记录改名关系（坏片 + 同索引成品 + 残留 .tmp）");
+
+                // 收尾清理：*.bad 只是中间证据，任务结束必须清干净，不在分片目录留孤儿
+                Eq(3, SegmentPatcher.ClearBadFiles(dir, null), "隔离清理: 收尾清掉 3 个 *.bad");
+                Eq(0, Directory.GetFiles(stream, "*.bad").Length, "隔离清理: 分片目录不留 .bad 孤儿");
+                Ok(!File.Exists(Path.Combine(stream, "02.ts")), "隔离清理: 清 .bad 不会把坏片放回来");
+                Ok(!File.Exists(Path.Combine(stream, "04.ts.tmp")), "隔离清理: 清 .bad 也不会把残留 .tmp 放回来");
+                Eq(0, SegmentPatcher.ClearBadFiles(dir, null), "隔离清理: 幂等，无 .bad 时返回 0");
+            }
+            finally
+            {
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("cleanup: " + ex.Message); }
+            }
+        }
+
+        // ---------------- FailSignals 三档判据（第 5 项：401/403 与 404/410 分家） ----------------
+        private static void TestFailSignalsTiers()
+        {
+            // Auth：只有 401/403、Unauthorized/Forbidden、token+expired 才算
+            Ok(FailSignals.LooksLikeAuthFailure("HTTP 401 Unauthorized"), "鉴权档: HTTP 401 判鉴权失效");
+            Ok(FailSignals.LooksLikeAuthFailure("403 Forbidden: 拒绝访问"), "鉴权档: 403 Forbidden 判鉴权失效");
+            Ok(FailSignals.LooksLikeAuthFailure("m3u8 里的 token 已 expired，请重新解析链接"), "鉴权档: token + expired 同时出现才判鉴权失效");
+            Ok(!FailSignals.LooksLikeAuthFailure("token 参数缺失但链接正常"), "鉴权档: 只出现 token 不够，不得判鉴权失效");
+            Ok(!FailSignals.LooksLikeAuthFailure("HttpRequestException: 连接被重置"), "鉴权档: 单凭 HttpRequestException 不算鉴权失效");
+            Ok(!FailSignals.LooksLikeAuthFailure("RetryUtil: 重试 10 次仍然失败"), "鉴权档: 单凭 RetryUtil 不算鉴权失效");
+            Ok(!FailSignals.LooksLikeAuthFailure("下载速度 1.2 MB/s"), "鉴权档: 普通日志行不误报");
+
+            // Part：404/410 归分片失效，可重下，绝不判死
+            Ok(FailSignals.LooksLikePartFailure("HTTP 404 Not Found"), "分片档: 404 判分片失效");
+            Ok(FailSignals.LooksLikePartFailure("410 Gone: 分片已删除"), "分片档: 410 判分片失效");
+            Ok(!FailSignals.LooksLikeAuthFailure("HTTP 404 Not Found"), "分片档: 404 不得被认成鉴权失效");
+            Ok(!FailSignals.LooksLikeAuthFailure("410 Gone: 分片已删除"), "分片档: 410 不得被认成鉴权失效");
+            Ok(FailSignals.LooksLikeEngineFailure("HTTP 404 Not Found"), "分片档: 404 仍进补片状态机（可重下）");
+
+            // 三档归一：Classify 只能是 Auth / Part / Decrypt / None 之一
+            Ok(FailSignals.Classify("401 (Unauthorized)") == FailKind.Auth, "三档归一: 401 → Auth");
+            Ok(FailSignals.Classify("HTTP 404 Not Found") == FailKind.Part, "三档归一: 404 → Part");
+            Ok(FailSignals.Classify("CryptographicException: Padding is invalid") == FailKind.Decrypt, "三档归一: 解密异常 → Decrypt");
+            Ok(FailSignals.Classify("下载速度 1.2 MB/s") == FailKind.None, "三档归一: 普通日志 → None");
+            Ok(FailSignals.Classify("") == FailKind.None, "三档归一: 空行 → None");
+        }
+
+        // ---------------- 缺陷①：续传目录归属识别（.parts\名字.id8） ----------------
+        private static void TestResumeOwnershipId8()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "rem_t_own_id8");
+            string want = TmpGuard.Expected(root, "demo");
+            string withId = TmpGuard.Expected(root, "demo", "1a2b3c4d");
+            Eq(Path.Combine(root, ".parts", "demo"), want, "①无 Id 目录 = .parts\\名字");
+            Eq(Path.Combine(root, ".parts", "demo.1a2b3c4d"), withId, "①带 Id 目录 = .parts\\名字.id8");
+
+            // resume 文件里写的就是带 id8 的目录。三参 Owned 旧口径只认 .parts\名字，
+            // 这里判 false → LoadResumeFile 把 tmp 清空 → 引擎在空目录里重下（缺陷①触发点）
+            Ok(TmpGuard.Owned(root, "demo", withId), "①三参 Owned 认 .parts\\名字.id8");
+            Ok(TmpGuard.Owned(root, "demo", Path.Combine(withId, "0____")), "①三参 Owned 认 id8 目录下的分片子目录");
+            Ok(TmpGuard.Owned(root, "demo", want), "①三参 Owned 仍认旧口径 .parts\\名字");
+            Ok(!TmpGuard.Owned(root, "demo", Path.Combine(root, ".parts", "demo2")), "①同前缀的别的任务不认");
+            Ok(!TmpGuard.Owned(root, "demo", Path.Combine(root, ".parts", "demo.zzzzzzzz")), "①非 8 位十六进制后缀不认");
+            Ok(!TmpGuard.Owned(root, "demo", root), "①保存目录本身不认");
+            Eq("1a2b3c4d", TmpGuard.EmbeddedId(root, "demo", withId), "①从分片目录反解任务 Id");
+
+            string url = "https://v.example.com/a/b.mp4";
+            // LoadResumeFile 的唯一闸门就是三参 OwnedResumeTmp：它判 false 就是「续传找不到文件」
+            Ok(ArgBuilder.OwnedResumeTmp(root, "demo", url, withId), "①OwnedResumeTmp 三参认带 id8 目录（续传不退化全量重下）");
+            Ok(ArgBuilder.OwnedResumeTmp(root, "demo", url, want), "①OwnedResumeTmp 三参仍认旧口径");
+            Ok(!ArgBuilder.OwnedResumeTmp(root, "demo", url, Path.Combine(root, "elsewhere")), "①OwnedResumeTmp 三参不认无关目录");
+
+            // 走到 Build：resume 且目录合法时必须原样沿用，并从目录里回填任务 Id
+            AppConfig cfg = new AppConfig();
+            cfg.Clamp();
+            BuiltArgs b = ArgBuilder.Build(cfg, url, root, "demo", "eng.exe", "", "", withId, "", "", 1);
+            Eq(withId, b.TmpDir, "①Build 续传沿用带 id8 的 tmp（不重建、不叠层）");
+            Eq("", b.TmpRejected, "①Build 不把带 id8 的 tmp 判成越界");
+            Eq("1a2b3c4d", b.TaskId, "①Build 从 tmp 反解任务 Id（旧 resume 不换 Id）");
+            Eq(withId, ArgVal(b.Args, "--tmp-dir"), "①--tmp-dir 指向原分片目录");
+
+            // 非法 tmp 仍然要挡住，不许当成续传
+            BuiltArgs bad = ArgBuilder.Build(cfg, url, root, "demo", "eng.exe", "", "", Path.Combine(root, "hijack"), "", "", 1);
+            Eq(Path.Combine(root, "hijack"), bad.TmpRejected, "①越界 tmp 仍被拒绝");
+            Eq(Path.Combine(root, ".parts", "demo"), bad.TmpDir, "①越界后按新任务重建分片目录");
+        }
+
+        // ---------------- 缺陷②：续传进度不超 100 / 不倒退 / 不从 0 重头跳 ----------------
+        private static void TestResumeProgressFloor()
+        {
+            string spd;
+            // 起跑前盘上已有 30 片，此时还不知道总数（进度只能挂 0，不能虚构）
+            Progress p = new Progress();
+            Ok(p.SeedDone(30), "②续传起点：SeedDone 接受盘上分片数");
+            Eq(30, p.Done, "②底数落到 Done");
+            Eq(0, p.PercentInt, "②总数未知时不虚构百分比");
+
+            // 引擎续传首帧总是从 0 重报（实测 0/51）。旧代码 Done=0 → 「从 0 重头跳」
+            Ok(p.Feed("[下载] 0/51 0.0%", out spd), "②续传首帧被识别为进度帧");
+            Eq(30, p.Done, "②引擎 0/51 首帧不得把续传起点清零");
+            Eq(58, p.PercentInt, "②续传首帧百分比 = 30/51 ≈ 58%");
+
+            // 落后于底数的帧不得让百分比倒退
+            p.Feed("[下载] 12/51 23.5%", out spd);
+            Eq(30, p.Done, "②落后帧不得把 Done 打回去");
+            Eq(58, p.PercentInt, "②落后帧不得让百分比倒退");
+
+            // 真实前进照常生效
+            p.Feed("[下载] 40/51 78.4%", out spd);
+            Eq(78, p.PercentInt, "②真实前进照常生效");
+
+            // 盘上分片数超过引擎给出的总数：截到 Total-1，绝不 100%
+            Progress q = new Progress();
+            q.Feed("[下载] 0/51 0.0%", out spd);
+            Ok(q.SeedDone(200), "②盘上分片数超过总数也接受");
+            Eq(50, q.Done, "②Done 截到 Total-1");
+            Eq(98, q.PercentInt, "②百分比不到 100，最后一格留给引擎收口");
+            Ok(q.PercentInt <= 100, "②百分比不得超过 100");
+
+            // 引擎自报越界百分比时夹住
+            Progress r = new Progress();
+            r.Feed("完成 120.0%", out spd);
+            Eq(100, r.PercentInt, "②越界百分比夹到 100");
+
+            // 重复 Seed 不叠加、不回退
+            Progress t = new Progress();
+            t.SeedDone(50);
+            Ok(!t.SeedDone(20), "②更小的底数不被接受");
+            Eq(50, t.Done, "②底数不被更小值覆盖");
+        }
+
+        // ---------------- 缺陷③：混流成功后只留 mp4，分片与 resume 残留全清 ----------------
+        private static void TestResumeCleanup()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "rem_t_clean_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            string parts = Path.Combine(root, ".parts");
+            string partDir = Path.Combine(parts, "demo.1a2b3c4d");
+            try
+            {
+                Directory.CreateDirectory(partDir);
+                File.WriteAllText(Path.Combine(partDir, "0.ts"), "seg");
+                File.WriteAllText(Path.Combine(root, "demo.1a2b3c4d.resume.json"), "{}");
+                File.WriteAllText(Path.Combine(root, "demo.resume.json"), "{}");
+                File.WriteAllText(Path.Combine(root, "other.resume.json"), "{}");
+                File.WriteAllText(Path.Combine(root, "demo.mp4"), "mp4");
+
+                // PruneParts 的第一道闸门：带 id8 的分片目录必须被判为本任务，
+                // 否则整树删除被跳过 → .parts 残留（缺陷③的真实触发点）
+                Ok(TmpGuard.Owned(root, "demo", partDir), "③PruneParts 闸门认带 id8 分片目录");
+                if (TmpGuard.Owned(root, "demo", partDir)) Directory.Delete(partDir, true);
+                if (Directory.GetFileSystemEntries(parts).Length == 0) Fs.TryDeleteDir(parts);
+                Ok(!Directory.Exists(partDir), "③分片目录已删除");
+
+                // 续传文件按「任务名 + id8 中缀」精确清，不碰别的任务、不碰成品
+                List<string> gone = TmpGuard.PruneResumeFiles(root, "demo");
+                Eq(2, gone.Count, "③清掉两份续传文件（带 id 与旧口径）");
+                Ok(!File.Exists(Path.Combine(root, "demo.1a2b3c4d.resume.json")), "③带 id 的 resume.json 已删");
+                Ok(!File.Exists(Path.Combine(root, "demo.resume.json")), "③旧口径 resume.json 已删");
+                Ok(File.Exists(Path.Combine(root, "other.resume.json")), "③别的任务的 resume.json 不动");
+                Ok(File.Exists(Path.Combine(root, "demo.mp4")), "③混流 mp4 不动");
+                Eq(2, Directory.GetFileSystemEntries(root).Length, "③保存目录只剩 mp4 与别的任务的续传文件");
+            }
+            finally
+            {
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+                catch (Exception __ex) { Note.Swallow(__ex); }
+            }
         }
     }
 }

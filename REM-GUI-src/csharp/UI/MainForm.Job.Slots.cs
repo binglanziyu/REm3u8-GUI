@@ -36,7 +36,9 @@ namespace Rem.UI
             public int Seq;
             public string LastErr = "";
             public readonly List<string> Tail = new List<string>();
-            public int PatchStage;    // 坏片补片状态机（每条槽独立）：0 未补 / 1 已续传重拉 / 2 已顶替
+            // 补片阶段机（每条槽独立，第 7 项：只表达阶段，重跑次数由 RestartCount 单独记账）
+            public Rem.Services.PatchStage PatchStage = Rem.Services.PatchStage.Idle;
+            public int PatchTopUp;    // 本任务累计顶替片数（第 4 项：成功横幅要标注"含 N 片顶替"）
             public bool PatchBusy;    // 补片正在线程池上跑（P1-2）：期间槽位继续占用，不再收尾、不再起新补片
             public bool SawFail;      // 引擎吐过失败信号（exit=0 也会出现，只看退出码会误判成功）
             public bool AuthFailed;   // 链接鉴权失效：补片救不了链接，直接跳过状态机
@@ -533,6 +535,18 @@ namespace Rem.UI
             }
 
             if (s.Runner != null) { try { s.Runner.Dispose(); } catch (Exception __ex) { Note.Swallow(__ex); } s.Runner = null; }
+
+            // 第 9 项：与前台收尾（MainForm.Job.Complete.cs 的 ClearBadFiles）同口径——
+            // 并行槽收尾也要清掉分片目录里的 *.bad 留证，否则任务结束后目录里会留一堆
+            // <idx>.ext.bad 孤儿。清不掉只吞掉异常，不影响这条任务的成败结论。
+            try
+            {
+                string bgTmp = (s.Args == null) ? "" : s.Args.TmpDir;
+                if (!string.IsNullOrEmpty(bgTmp) && Directory.Exists(bgTmp))
+                    SegmentPatcher.ClearBadFiles(bgTmp, log);
+            }
+            catch (Exception __bx) { Note.Swallow(__bx); }
+
             s.Item = it;
             RefreshQueue();
             MarkJobsDirtyUrgent();
@@ -549,7 +563,14 @@ namespace Rem.UI
         private bool TryPatchBg(BgSlot s, string reason)
         {
             if (cfg == null || !cfg.AutoPatch) return false;
-            if (s.PatchStage >= 2) return false;
+            if (s.PatchStage == PatchStage.Done) return false;
+            if (s.PatchStage == PatchStage.Replace)
+            {
+                // ③ 顶替那一轮也跑过、续跑仍然失败：三阶段全部用尽，交回常规失败口径
+                s.PatchStage = PatchStage.Done;
+                log.Warn(">> 并行补片 #" + s.Seq + "：三阶段已用尽（①整轮续跑重下 ②坏片隔离后整轮重跑 ③相邻顶替），仍有缺失，停止自动补片");
+                return false;
+            }
 
             // P1-9：自动重启次数预算。补片只在"引擎已经挂了"之后触发，预算不封顶时
             // 一条源站已失效的链接会被无限重启——越失败越费资源，还刷满日志。
@@ -575,21 +596,27 @@ namespace Rem.UI
                 return false;
             }
 
-            if (s.PatchStage == 0)
+            PatchStage next = PatchPlan.Next(s.PatchStage);
+            if (next == PatchStage.Done) return false;
+            // 进入顶替的判据唯一：上一阶段必须确实是坏片隔离
+            if (next == PatchStage.Replace && !PatchPlan.AllowReplace(s.PatchStage))
             {
-                s.PatchStage = 1;
-                s.SawFail = false;
-                log.Warn(">> 并行补片 1/2 #" + s.Seq + "：" + reason + "，重新拉取清单，保留已下载分片只补缺的部分");
-                return RestartBg(s);
+                s.PatchStage = PatchStage.Done;
+                log.Warn(">> 并行补片 #" + s.Seq + "：未经坏片隔离就想进入顶替，已拒绝并停止自动补片");
+                return false;
             }
 
-            s.PatchStage = 2;
+            s.PatchStage = next;
             s.SawFail = false;
-            log.Warn(">> 并行补片 2/2 #" + s.Seq + "：重新下载后仍有缺失，改用前后相邻分片顶替");
+            log.Warn(">> 并行补片 " + PatchPlan.StageNo(next) + "/3 #" + s.Seq + "（" + reason + "）："
+                     + PatchPlan.StageText(next));
 
-            // P1-2：逐片判坏/顶替是秒级磁盘活儿，下沉到线程池，结论由 FinishPatchBg 回投收尾。
+            // ① 只重拉清单续跑，不动任何分片文件；②③ 要逐片开文件判定，下沉到线程池
+            if (next == PatchStage.Resume) return RestartBg(s);
+
+            // P1-2：逐片判坏/顶替是秒级磁盘活儿，结论由 FinishPatchBg 回投收尾。
             // 这里返回 true 表示"槽位继续占用"，与同步实现的契约一致。
-            StartPatchBg(s, tmp, cfg.PatchPercent);
+            StartPatchBg(s, tmp, cfg.PatchPercent, PatchPlan.WorkOf(next));
             return true;
         }
 

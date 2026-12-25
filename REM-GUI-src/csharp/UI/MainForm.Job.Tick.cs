@@ -183,6 +183,25 @@ namespace Rem.UI
         private const double SegMinIntervalSeconds = 1.5;
 
         /// <summary>
+        /// 续传起跑垫底：把「盘上已有的分片数」先写进进度，让续传开局就显示真实位置，
+        /// 并把这一格记成进度下限（Progress.DoneFloor）——引擎续传时从 0 重新报数也不会往前倒。
+        /// </summary>
+        private void SeedResumeProgress(Progress p, string dir)
+        {
+            if (p == null) return;
+            int n = CountSegmentsIncremental(dir);
+            if (n <= 0) return;
+            // 顺手把这次统计结果塞进采样缓存：下一拍 SamplePartsProgress 不必重复扫盘
+            segCacheDir = dir;
+            segCacheAt = DateTime.Now;
+            segLastTotal = n;
+            if (p.SeedDone(n))
+            {
+                log.Dim(">> 续传起点：盘上已有 " + n + " 个分片，进度自 " + p.PercentInt + "% 起算");
+            }
+        }
+
+        /// <summary>
         /// 兜底进度：某些流（实测 fMP4 + AES-128）引擎的进度帧全程停在 0/N，
         /// 只有临时目录里落盘的分片数是真的。只在「引擎超过 2 秒没报过新帧」时接管，
         /// 正常流永远走不到这里，不会和引擎自己的计数打架。

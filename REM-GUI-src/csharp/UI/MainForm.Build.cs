@@ -375,7 +375,7 @@ namespace Rem.UI
             tip.ShowAlways = true;
 
             tip.SetToolTip(numThreads, "分片下载并发线程数，默认 16；家用带宽 8~16 足够，过高反而易被限速");
-            tip.SetToolTip(numRetries, "单个分片失败后的重试次数，默认 3");
+            tip.SetToolTip(numRetries, "单个分片失败后的重试次数，默认 5（0 表示不下发该参数，交给引擎默认）");
             tip.SetToolTip(numTimeout, "单次 HTTP 请求超时（秒），默认 15；慢源/直播可调大");
             tip.SetToolTip(txtSpeed, "限速（M/s）：整数最多 3 位、小数最多 3 位，相当于可填到 1KB/s 精度；填 0 表示不限速");
             tip.SetToolTip(btnEngine, "当前下载引擎；点开可切换版本、选外部 exe、打开引擎目录");

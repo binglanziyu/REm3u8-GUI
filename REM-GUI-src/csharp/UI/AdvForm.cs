@@ -235,7 +235,7 @@ namespace Rem.UI
             LogLimit = logLimit;
             // 补片上限同样空/非法回落默认，越界按统一边界夹紧
             int patchPct;
-            if (!int.TryParse(numPatch.Text.Trim(), out patchPct)) patchPct = 50;
+            if (!int.TryParse(numPatch.Text.Trim(), out patchPct)) patchPct = AppConfig.PatchPercentDefault;
             if (patchPct < AppConfig.PatchPercentMin) patchPct = AppConfig.PatchPercentMin;
             if (patchPct > AppConfig.PatchPercentMax) patchPct = AppConfig.PatchPercentMax;
             PatchPercent = patchPct;

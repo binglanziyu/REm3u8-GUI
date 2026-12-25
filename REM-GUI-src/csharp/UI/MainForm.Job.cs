@@ -19,9 +19,15 @@ namespace Rem.UI
     public sealed partial class MainForm : Form
     {
         // ================= 坏片自动补片（auto-patch）状态机 =================
-        // 0 = 未介入；1 = 已重拉清单续跑一次；2 = 已用相邻分片补好并再次续跑；>=2 不再接续
-        // 每次用户新开任务在 OnStart 里归零；引擎失败后只在这里单调推进，杜绝续跑死循环
-        private int patchStage;
+        // 阶段语义见 Services\PatchPlan.cs：Idle → Resume(①整轮续跑) → Isolate(②坏片隔离后整轮再跑)
+        // → Replace(③相邻顶替) → Done(用尽，不再补)。只单调推进，杜绝续跑死循环；
+        // 每次用户新开任务在 MainForm.Queue.cs 起跑处归零。
+        // 补片阶段机（第 7 项）：只表达阶段枚举，重跑次数另由 fgRestartCount 记账，
+        // 两者不许再挤在同一个 int 里（原来 patchStage 既是"第几次重跑"又是"是否已顶替"）。
+        private PatchStage patchStage = PatchStage.Idle;
+        // 本次任务累计顶替片数（第 4 项）：成功横幅与任务日志据此标注"含 N 片顶替（画面可能重复）"；
+        // 分片清理行为不变——收尾后仍然只留混流产物。
+        private int patchTopUp;
         // 引擎的失败信号：坏片「分片数量校验不通过」、合并/混流失败「Mux failed / ERROR: Failed」，
         // 这几种情况的退出码全是 0，只认退出码会把失败当成完成并清掉续传与分片
         private bool sawJobFailed;

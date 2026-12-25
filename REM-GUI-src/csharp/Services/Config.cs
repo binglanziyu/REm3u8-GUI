@@ -15,7 +15,9 @@ namespace Rem.Services
     {
         public string SaveDir = "";
         public int Threads = 16;
-        public int Retries = 3;
+        // 单分片重试次数默认 5：引擎默认 3 次在源站抖一下时经常还没重试够就被判失败，
+        // 触发整轮补片/顶替（画面重复）。默认值与界面回落统一走 RetriesDefault 这一个真源。
+        public int Retries = RetriesDefault;
         public int Timeout = 15;
 
         // 限速：固定单位 M/s，最多 3 位小数（0.001M ≈ 1KB/s），整数最多 3 位；0 表示不限速
@@ -59,10 +61,12 @@ namespace Rem.Services
         public bool AutoPatch = true;
 
         /// <summary>
-        /// 自动补片上限（缺失率百分比，1–70，默认 50）：坏片补片时缺失率不超过该比例就用相邻分片顶替补齐，
+        /// 自动补片上限（缺失率百分比，1–70，默认 30）：坏片补片时缺失率不超过该比例就用相邻分片顶替补齐，
         /// 超过就整组放弃并如实报错。高级设置「补片上限」可调，调用方经 SegmentPatcher.Patch 的 maxPercent 传入。
+        /// 默认 30 而不是 50：顶替出来的片在成片里就是同一画面反复，比例越高成片越失真；
+        /// 30% 已能覆盖常见的零星坏片，超过这个量级本就该老实报错去换链接/换源。
         /// </summary>
-        public int PatchPercent = 50;
+        public int PatchPercent = PatchPercentDefault;
 
         // 系统代理开关（D8）：false = 不使用系统代理（默认值，界面默认不勾），
         // 此时 ArgBuilder 显式下发 --use-system-proxy false；true = 使用系统代理，不下发该参数。
@@ -97,6 +101,13 @@ namespace Rem.Services
         /// 最高只放到 70%：缺失过半后邻片顶替会把成片补成大量重复，上限再高只是把“如实报错”拖得更晚。</summary>
         public const int PatchPercentMin = 1;
         public const int PatchPercentMax = 70;
+
+        /// <summary>补片上限默认值（3.1 缺陷：50 → 30）。配置默认、界面空/非法回落、补片器兜底三处共用本常量。</summary>
+        public const int PatchPercentDefault = 30;
+
+        /// <summary>单分片重试次数默认值（3.1 缺陷：3 → 5）。配置默认与界面回落共用本常量；
+        /// Retries &lt;= 0 表示“不下发 --download-retry-count”，交给引擎自己的默认。</summary>
+        public const int RetriesDefault = 5;
 
         /// <summary>把 M/s 数值编译成 N_m3u8DL-RE 认识的形式（8M / 0.5M）；不限速返回空串。</summary>
         public string SpeedArg()

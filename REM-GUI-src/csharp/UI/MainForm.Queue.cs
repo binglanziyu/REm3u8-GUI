@@ -718,7 +718,12 @@ namespace Rem.UI
             it.ResumeWanted = false;
 
             // 每次起跑都清一次自动补片状态，别把上一条任务的接续标记带过来
-            patchStage = 0;
+            // （第 11 项：新增状态一并纳入——patchStage 用枚举本名而不是字面量 0，
+            //   patchTopUp 是第 4 项新加的累计顶替片数，不清会把上一条任务的顶替片数带进本条成功横幅）
+            patchStage = PatchStage.Idle;
+            patchTopUp = 0;
+            fgRestartCount = 0;
+            fgNextRestartAt = DateTime.MinValue;
             sawJobFailed = false;
             decryptHintShown = false;
             sawAuthFailed = false;

@@ -4,8 +4,10 @@
 //  "D:\" 或 "C:\Users"，而续传成功后 PruneParts() 会对它做 Directory.Delete(x, true)。
 //  这里给出唯一判定口径：只有落在「本项目为该任务预分配的 .parts\<名字>」之下的路径
 //  才允许作为 --tmp-dir 使用、才允许被递归清理，其余一律忽略并重建。
+//  新口径（P0-1）分片目录带任务 Id 后缀：.parts\<名字>.<id8>，判定口径同步认这一形态。
 // =====================================================================
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -53,7 +55,29 @@ namespace Rem.Core
             if (want.Length == 0 || got.Length == 0) return false;
             if (string.Equals(want, got, StringComparison.OrdinalIgnoreCase)) return true;
             // 必须是 want + 分隔符 的前缀，避免 "name2" 命中 "name" 这类同前缀误判
-            return got.StartsWith(want + "\\", StringComparison.OrdinalIgnoreCase);
+            if (got.StartsWith(want + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+            // 新口径（P0-1）：同名分片目录带任务 Id 后缀 —— .parts\<名字>.<id8>，续传文件里写的就是它。
+            // 只认紧跟在 <名字>. 之后的 8 位十六进制这一段（其下的分片子目录同样认父级那一段），
+            // 不接受别的名字：.parts\demo2 与 .parts\其它任务 一律不算本任务。
+            string head = want + ".";
+            if (!got.StartsWith(head, StringComparison.OrdinalIgnoreCase)) return false;
+            string rest = got.Substring(head.Length);
+            int sep = rest.IndexOf('\\');
+            if (sep >= 0) rest = rest.Substring(0, sep);
+            return IsHex8(rest);
+        }
+
+        /// <summary>是否为 8 位十六进制串（分片目录里的任务 Id 片段）。</summary>
+        private static bool IsHex8(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length != 8) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+                if (!ok) return false;
+            }
+            return true;
         }
 
         /// <summary>
@@ -108,13 +132,7 @@ namespace Rem.Core
             string rest = got.Substring(head.Length);
             int sep = rest.IndexOf('\\');
             if (sep >= 0) rest = rest.Substring(0, sep);
-            if (rest.Length != 8) return "";
-            for (int i = 0; i < rest.Length; i++)
-            {
-                char ch = rest[i];
-                bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-                if (!hex) return "";
-            }
+            if (!IsHex8(rest)) return "";
             return rest.ToLowerInvariant();
         }
 
@@ -130,6 +148,48 @@ namespace Rem.Core
             if (Owned(saveDir, withId, tmp)) return true;
             if (withId == name) return false;
             return Owned(saveDir, name, tmp);
+        }
+
+        /// <summary>
+        /// 清掉保存目录里「本任务名」的续传文件残留：&lt;名字&gt;.resume.json（旧口径）
+        /// 与 &lt;名字&gt;.&lt;id8&gt;.resume.json（新口径）。返回被删掉的路径。
+        /// RemoveResume() 只删「本次运行写成的那一份」：暂停/取消/换 Id 重开留下的同名续传文件
+        /// 会一直躺在保存目录里，表现为「已经下载完了，窗口还提示有未完成任务、拖进去又要续传」。
+        /// 只按任务名精确匹配（含 8 位十六进制中缀），不碰其它任务的续传文件、不碰成品。
+        /// </summary>
+        public static List<string> PruneResumeFiles(string saveDir, string name)
+        {
+            List<string> gone = new List<string>();
+            if (string.IsNullOrEmpty(saveDir) || string.IsNullOrEmpty(name)) return gone;
+            string[] files;
+            try
+            {
+                if (!Directory.Exists(saveDir)) return gone;
+                files = Directory.GetFiles(saveDir, "*.resume.json");
+            }
+            catch (Exception __ex) { Note.Swallow(__ex); return gone; }
+            const string tail = ".resume.json";
+            string legacy = name + tail;
+            string head = name + ".";
+            for (int i = 0; i < files.Length; i++)
+            {
+                string leaf;
+                try { leaf = Path.GetFileName(files[i]); }
+                catch (Exception __ex2) { Note.Swallow(__ex2); continue; }
+                bool mine = string.Equals(leaf, legacy, StringComparison.OrdinalIgnoreCase);
+                if (!mine && leaf.Length == head.Length + 8 + tail.Length
+                    && leaf.StartsWith(head, StringComparison.OrdinalIgnoreCase)
+                    && leaf.EndsWith(tail, StringComparison.OrdinalIgnoreCase))
+                {
+                    mine = IsHex8(leaf.Substring(head.Length, 8));
+                }
+                if (!mine) continue;
+                Fs.TryDeleteFile(files[i]);
+                // 删不掉（被别的实例占用等）就不计入，下次收尾还会再试一遍
+                try { if (!File.Exists(files[i])) gone.Add(files[i]); }
+                catch (Exception __ex3) { Note.Swallow(__ex3); }
+            }
+            return gone;
         }
     }
 }

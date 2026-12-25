@@ -89,9 +89,10 @@ namespace Rem.Engine
             string name = ResolveName(saveDir, rawName, url, resume);
             b.SaveName = name;
 
-            // P0-1 根治的兼容支路：拖入旧 resume 时上层还没有任务 Id（或换了新 Id），
-            // 此时沿用它分片目录里原本的 8 位 Id，避免把已有进度判成「不属于本任务」白丢。
-            if (resume && !TmpGuard.Owned(saveDir, name, b.TaskId, resumeTmp))
+            // P0-1 根治的配套：拖入 resume 时上层还没有任务 Id（或换了新 Id），只要分片目录自带
+            // 8 位 Id 就沿用它。不沿用会「每次续传换一个 Id」，续传文件名跟着变，保存目录里
+            // 攒下一串 <名字>.<id8>.resume.json，且分片目录名与续传文件名对不上。
+            if (resume)
             {
                 string emb = TmpGuard.EmbeddedId(saveDir, name, resumeTmp);
                 if (emb.Length > 0) b.TaskId = emb;
@@ -125,7 +126,12 @@ namespace Rem.Engine
             // P0-5：这里统一收敛，所有起跑路径（前台 / 并行槽 / 补片续跑 / 参数预览）都过同一处算法
             b.ThreadsUsed = EffectiveThreads(cfg, parallelSlots);
             a.Add("--thread-count"); a.Add(b.ThreadsUsed.ToString());
-            a.Add("--download-retry-count"); a.Add(cfg.Retries.ToString());
+            // Retries <= 0 表示「不干预」：不下发该参数，让引擎用自己的默认。
+            // 老实现无条件下发，配置成 0 时反而把引擎的重试压成 0 次，一片抖动就整轮失败 → 白跑补片。
+            if (cfg.Retries > 0)
+            {
+                a.Add("--download-retry-count"); a.Add(cfg.Retries.ToString());
+            }
             a.Add("--http-request-timeout"); a.Add(cfg.Timeout.ToString());
 
             if (!string.IsNullOrEmpty(ffmpegExe))
